@@ -7,9 +7,9 @@ const http = require('http');
 // 1. CONFIGURATION
 // ==========================================
 const CONFIG = {
-  host: 'YOUR_SERVER_NAME.aternos.me', // Your Aternos DynIP or address
-  port: 12345,                        // Your Aternos server port
-  username: 'AFK_GuardBot',           // Bot's in-game name
+  host: 'oneb.falix.gg', // Your Aternos DynIP or address
+  port: 54144,                        // Your Aternos server port
+  username: 'burger_verma',           // Bot's in-game name
   version: false,                     // Auto-detect version (or specify e.g. '1.20.4')
   master: 'YourMinecraftUsername'     // Your exact Minecraft username
 };
