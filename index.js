@@ -37,11 +37,13 @@ const ESSENTIAL_ITEMS = new Set([
 // ==========================================
 // 2. REPLIT KEEP-ALIVE SERVER
 // ==========================================
+const PORT = process.env.PORT || 3000;
+
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   res.end('Minecraft Bot is active and running!\n');
-}).listen(3000, () => {
-  console.log('[*] Keep-alive HTTP server listening on port 3000');
+}).listen(PORT, () => {
+  console.log(`[*] Keep-alive HTTP server listening on port ${PORT}`);
 });
 
 // ==========================================
