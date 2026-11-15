@@ -11,7 +11,7 @@ const CONFIG = {
   port: 54144,                        // Your Aternos server port
   username: 'burger_verma',           // Bot's in-game name
   version: false,                     // Auto-detect version (or specify e.g. '1.20.4')
-  master: 'YourMinecraftUsername'     // Your exact Minecraft username
+  master: 'krishu573'     // Your exact Minecraft username
 };
 
 // Hostile mobs to target when Guard Mode is enabled
