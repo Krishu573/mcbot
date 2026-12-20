@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MC Bot Controller</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background: #111;
+      color: #eee;
+      margin: 0;
+      padding: 16px;
+      display: grid;
+      grid-template-columns: 1fr 320px;
+      gap: 16px;
+    }
+    iframe {
+      width: 100%;
+      height: 65vh;
+      border: 1px solid #333;
+      border-radius: 8px;
+      background: #000;
+    }
+    .panel {
+      background: #1c1c1c;
+      padding: 14px;
+      border-radius: 8px;
+      border: 1px solid #333;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .chat-box {
+      height: 220px;
+      overflow-y: auto;
+      background: #0f0f0f;
+      padding: 8px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    button, input {
+      background: #2a2a2a;
+      color: #fff;
+      border: 1px solid #444;
+      padding: 6px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    button:hover { background: #3a3a3a; }
+    input { flex: 1; cursor: text; }
+    @media (max-width: 800px) {
+      body { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div>
+    <h3>Live Bot View (Use WASD, Space, Shift, Ctrl)</h3>
+    <iframe src="http://localhost:3007" title="3D Bot View (Local)"></iframe>
+    <div class="row" style="margin-top: 10px;">
+      <button onclick="socket.emit('attack')">Attack / Break</button>
+      <button onclick="socket.emit('use')">Use / Interact</button>
+      <button onclick="turn(-0.25, 0)">Look Left</button>
+      <button onclick="turn(0.25, 0)">Look Right</button>
+      <button onclick="turn(0, 0.2)">Look Up</button>
+      <button onclick="turn(0, -0.2)">Look Down</button>
+    </div>
+    <div class="row" style="margin-top: 10px;">
+      <span>Hotbar:</span>
+      <script>
+        for (let i = 0; i < 9; i++) {
+          document.write(`<button onclick="socket.emit('slot', ${i})">${i + 1}</button>`);
+        }
+      </script>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div id="stats">HP: -- | Food: -- | Pos: --</div>
+    <div class="chat-box" id="chat"></div>
+    <form class="row" id="chatForm">
+      <input id="chatInput" placeholder="Type chat or /command..." />
+      <button type="submit">Send</button>
+    </form>
+    <a href="http://localhost:3008" target="_blank" style="color: #7cc4ff;">
+      Open Live Inventory (Local) &rarr;
+    </a>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    let yaw = 0, pitch = 0;
+
+    function turn(dy, dp) {
+      yaw += dy;
+      pitch = Math.max(-1.5, Math.min(1.5, pitch + dp));
+      socket.emit('look', { yaw, pitch });
+    }
+
+    const keyMap = {
+      KeyW: 'forward',
+      KeyS: 'back',
+      KeyA: 'left',
+      KeyD: 'right',
+      Space: 'jump',
+      ShiftLeft: 'sneak',
+      ControlLeft: 'sprint',
+    };
+
+    window.addEventListener('keydown', (e) => {
+      if (document.activeElement.tagName === 'INPUT') return;
+      if (keyMap[e.code]) socket.emit('control', { state: keyMap[e.code], active: true });
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (keyMap[e.code]) socket.emit('control', { state: keyMap[e.code], active: false });
+    });
+
+    socket.on('stats', (s) => {
+      const p = s.pos ? `${s.pos.x}, ${s.pos.y}, ${s.pos.z}` : '--';
+      document.getElementById('stats').textContent = `HP: ${s.health} | Food: ${s.food} | Pos: ${p}`;
+    });
+
+    socket.on('chat', ({ username, message }) => {
+      const div = document.createElement('div');
+      div.textContent = `<${username}> ${message}`;
+      const chat = document.getElementById('chat');
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+    });
+
+    document.getElementById('chatForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('chatInput');
+      socket.emit('chat', input.value);
+      input.value = '';
+    });
+  </script>
+</body>
+</html>
