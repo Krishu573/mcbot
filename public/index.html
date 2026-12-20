@@ -15,12 +15,13 @@
       grid-template-columns: 1fr 320px;
       gap: 16px;
     }
-    iframe {
+    canvas {
       width: 100%;
-      height: 65vh;
+      height: 60vh;
       border: 1px solid #333;
       border-radius: 8px;
-      background: #000;
+      background: #0a0f0a;
+      display: block;
     }
     .panel {
       background: #1c1c1c;
@@ -31,14 +32,15 @@
       flex-direction: column;
       gap: 12px;
     }
-    .chat-box {
-      height: 220px;
+    .chat-box, .inv-box {
       overflow-y: auto;
       background: #0f0f0f;
       padding: 8px;
       border-radius: 6px;
       font-size: 13px;
     }
+    .chat-box { height: 180px; }
+    .inv-box { height: 140px; }
     .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     button, input {
       background: #2a2a2a;
@@ -57,8 +59,8 @@
 </head>
 <body>
   <div>
-    <h3>Live Bot View (Use WASD, Space, Shift, Ctrl)</h3>
-    <iframe src="http://localhost:3007" title="3D Bot View (Local)"></iframe>
+    <h3>Live Bot Radar (Use WASD, Space, Shift, Ctrl)</h3>
+    <canvas id="radar" width="700" height="420"></canvas>
     <div class="row" style="margin-top: 10px;">
       <button onclick="socket.emit('attack')">Attack / Break</button>
       <button onclick="socket.emit('use')">Use / Interact</button>
@@ -84,15 +86,18 @@
       <input id="chatInput" placeholder="Type chat or /command..." />
       <button type="submit">Send</button>
     </form>
-    <a href="http://localhost:3008" target="_blank" style="color: #7cc4ff;">
-      Open Live Inventory (Local) &rarr;
-    </a>
+    <div>
+      <div style="font-size: 13px; margin-bottom: 6px; color: #aaa;">Inventory</div>
+      <div class="inv-box" id="inv">Empty</div>
+    </div>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script>
     const socket = io();
     let yaw = 0, pitch = 0;
+    const canvas = document.getElementById('radar');
+    const ctx = canvas.getContext('2d');
 
     function turn(dy, dp) {
       yaw += dy;
@@ -100,14 +105,52 @@
       socket.emit('look', { yaw, pitch });
     }
 
+    function drawRadar(entities = [], botYaw = 0) {
+      const w = canvas.width, h = canvas.height;
+      const cx = w / 2, cy = h / 2, scale = 5;
+      ctx.clearRect(0, 0, w, h);
+
+      // Grid rings
+      ctx.strokeStyle = '#1f331f';
+      for (let r = 10; r <= 40; r += 10) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Facing direction arrow
+      const fx = -Math.sin(botYaw) * 26;
+      const fz = -Math.cos(botYaw) * 26;
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + fx, cy + fz);
+      ctx.stroke();
+
+      // Bot dot
+      ctx.fillStyle = '#4ade80';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Nearby players & mobs
+      entities.forEach((e) => {
+        const x = cx + e.dx * scale;
+        const y = cy + e.dz * scale;
+        ctx.fillStyle = e.type === 'player' ? '#60a5fa' : '#f87171';
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ddd';
+        ctx.font = '12px system-ui';
+        ctx.fillText(e.name, x + 8, y + 4);
+      });
+    }
+
     const keyMap = {
-      KeyW: 'forward',
-      KeyS: 'back',
-      KeyA: 'left',
-      KeyD: 'right',
-      Space: 'jump',
-      ShiftLeft: 'sneak',
-      ControlLeft: 'sprint',
+      KeyW: 'forward', KeyS: 'back', KeyA: 'left', KeyD: 'right',
+      Space: 'jump', ShiftLeft: 'sneak', ControlLeft: 'sprint',
     };
 
     window.addEventListener('keydown', (e) => {
@@ -122,6 +165,15 @@
     socket.on('stats', (s) => {
       const p = s.pos ? `${s.pos.x}, ${s.pos.y}, ${s.pos.z}` : '--';
       document.getElementById('stats').textContent = `HP: ${s.health} | Food: ${s.food} | Pos: ${p}`;
+      if (typeof s.yaw === 'number') yaw = s.yaw;
+      drawRadar(s.entities, s.yaw || 0);
+
+      const invEl = document.getElementById('inv');
+      if (s.inventory && s.inventory.length) {
+        invEl.innerHTML = s.inventory.map((i) => `${i.name} × ${i.count}`).join('<br>');
+      } else {
+        invEl.textContent = 'Empty';
+      }
     });
 
     socket.on('chat', ({ username, message }) => {
