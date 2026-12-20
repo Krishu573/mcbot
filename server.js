@@ -15,11 +15,11 @@ app.get('/ping', (req, res) => res.send('OK'));
 
 // Configure your Minecraft server details via environment variables (or defaults below)
 const bot = mineflayer.createBot({
-  host: process.env.MC_HOST || 'ind14.softhost.in',
-  port: parseInt(process.env.MC_PORT || '25566', 10),
-  username: process.env.MC_USERNAME || 'Krishu5732588',
+  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
+  port: parseInt(process.env.MC_PORT || '25565', 10),
+  username: process.env.MC_USERNAME || 'WebBot',
   version: process.env.MC_VERSION || '1.21.11',
-  auth: 'offline'
+  auth: 'offline',
 });
 
 const ENABLE_VIEWER = process.env.ENABLE_VIEWER === 'true';
@@ -27,8 +27,9 @@ const ENABLE_VIEWER = process.env.ENABLE_VIEWER === 'true';
 bot.once('spawn', () => {
   console.log('Bot spawned!');
 
-  // Optional 3D viewer and inventory viewer (recommended for local PC testing only)
-  // To enable locally: install prismarine-viewer & mineflayer-web-inventory, then set ENABLE_VIEWER=true
+  // Optional 3D viewer and inventory viewer (for local PC testing only)
+  // To enable locally: npm install prismarine-viewer mineflayer-web-inventory
+  // Then set ENABLE_VIEWER=true
   if (ENABLE_VIEWER) {
     try {
       const { mineflayer: mineflayerViewer } = require('prismarine-viewer');
@@ -41,20 +42,39 @@ bot.once('spawn', () => {
     }
   }
 
-  // Stream bot stats to the dashboard every second
+  // Stream bot stats, nearby entities (for 2D radar), and inventory every 500ms
   setInterval(() => {
+    if (!bot.entity) return;
+
+    const entities = Object.values(bot.entities)
+      .filter((e) => e !== bot.entity && (e.type === 'player' || e.type === 'mob'))
+      .map((e) => ({
+        name: e.username || e.name || 'entity',
+        type: e.type,
+        dx: +(e.position.x - bot.entity.position.x).toFixed(1),
+        dz: +(e.position.z - bot.entity.position.z).toFixed(1),
+      }))
+      .filter((e) => Math.abs(e.dx) <= 40 && Math.abs(e.dz) <= 40);
+
+    const inventory = bot.inventory.items().map((item) => ({
+      name: item.displayName || item.name,
+      count: item.count,
+      slot: item.slot,
+    }));
+
     io.emit('stats', {
       health: bot.health,
       food: bot.food,
-      pos: bot.entity?.position
-        ? {
-            x: bot.entity.position.x.toFixed(1),
-            y: bot.entity.position.y.toFixed(1),
-            z: bot.entity.position.z.toFixed(1),
-          }
-        : null,
+      yaw: bot.entity.yaw,
+      pos: {
+        x: bot.entity.position.x.toFixed(1),
+        y: bot.entity.position.y.toFixed(1),
+        z: bot.entity.position.z.toFixed(1),
+      },
+      entities,
+      inventory,
     });
-  }, 1000);
+  }, 500);
 });
 
 // Forward Minecraft chat to your web browser
