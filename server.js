@@ -15,9 +15,9 @@ app.get('/ping', (req, res) => res.send('OK'));
 
 // Configure your Minecraft server details via environment variables (or defaults below)
 const bot = mineflayer.createBot({
-  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
-  port: parseInt(process.env.MC_PORT || '25565', 10),
-  username: process.env.MC_USERNAME || 'WebBot',
+  host: process.env.MC_HOST || 'ind14.softhost.in',
+  port: parseInt(process.env.MC_PORT || '25566', 10),
+  username: process.env.MC_USERNAME || 'Krishu5732588',
   version: process.env.MC_VERSION || '1.21.11',
   auth: 'offline'
 });
