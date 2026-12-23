@@ -338,7 +338,6 @@ function sendAuthCommand(instance, forcedMode = null, isModeSwitch = false) {
       ? `/register ${cfg.password} ${cfg.password}`
       : `/register ${cfg.password}`;
     instance.chat(cmd);
-    markRegistered(true);
     notify('Sent `/register` (one-time) and saved to `state.json`. Future joins will use `/login`.');
   } else {
     instance.chat(`/login ${cfg.password}`);
@@ -884,9 +883,11 @@ function startBot() {
       (lower.includes('successfully registered') ||
         lower.includes('registered successfully') ||
         lower.includes('registration successful') ||
+        lower.includes('successful registration') ||
         lower.includes('successfully logged in') ||
         lower.includes('logged in successfully') ||
         lower.includes('login successful') ||
+        lower.includes('successful login') ||
         lower.includes('you are now logged in') ||
         lower.includes('you have been logged in') ||
         lower.includes('already logged in') ||
@@ -944,6 +945,10 @@ function startBot() {
       !authDone &&
       !authSwitchedMode &&
       (lower.includes('not registered') ||
+        lower.includes("isn't registered") ||
+        lower.includes('isnt registered') ||
+        lower.includes('is not registered') ||
+        lower.includes('not been registered') ||
         lower.includes('register first') ||
         lower.includes('need to register'))
     ) {
