@@ -1,4 +1,14 @@
 require('dotenv').config();
+const http = require('http');
+const httpPort = Number(process.env.PORT) || 10000;
+http
+  .createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(req.url && req.url.startsWith('/ping') ? 'ok' : 'mc-stealth-bot running');
+  })
+  .listen(httpPort, '0.0.0.0', () => {
+    console.log(`[HTTP] Keep-alive listening on 0.0.0.0:${httpPort}`);
+  });
 const fs = require('fs');
 const path = require('path');
 const mineflayer = require('mineflayer');
