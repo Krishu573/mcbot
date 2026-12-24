@@ -3,14 +3,16 @@ const http = require('http');
 
 // Render Web Service HTTP Keep-Alive (must bind 0.0.0.0 early)
 const httpPort = Number(process.env.PORT) || 10000;
-http
-  .createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end(req.url && req.url.startsWith('/ping') ? 'ok' : 'mc-stealth-bot running');
-  })
-  .listen(httpPort, '0.0.0.0', () => {
-    console.log(`[HTTP] Keep-alive listening on 0.0.0.0:${httpPort}`);
-  });
+const httpServer = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end(req.url && req.url.startsWith('/ping') ? 'ok' : 'mc-stealth-bot running');
+});
+httpServer.on('error', (err) => {
+  console.log('[HTTP] Server error:', err.message);
+});
+httpServer.listen(httpPort, '0.0.0.0', () => {
+  console.log(`[HTTP] Keep-alive listening on 0.0.0.0:${httpPort}`);
+});
 
 const fs = require('fs');
 const path = require('path');
@@ -52,6 +54,7 @@ const cfg = {
   autoDefend: process.env.AUTO_DEFEND !== 'false',
   autoTotem: process.env.AUTO_TOTEM !== 'false',
   pvpMode: (process.env.PVP_MODE || 'legit').trim().toLowerCase() === 'aggressive' ? 'aggressive' : 'legit',
+  pvpCrits: (process.env.PVP_CRITS || 'on').trim().toLowerCase() !== 'off',
   pvpRetreatHp: Number(process.env.PVP_RETREAT_HP || 6),
 };
 
@@ -148,14 +151,23 @@ function extractText(val) {
   }
   if (Array.isArray(val)) return val.map(extractText).filter(Boolean).join('');
   if (typeof val === 'object') {
+    if (typeof val.toString === 'function') {
+      const str = val.toString();
+      if (str && str !== '[object Object]') return str.trim();
+    }
     const obj = 'type' in val && 'value' in val ? simplifyNbt(val) : val;
     if (typeof obj !== 'object' || obj === null) return extractText(obj);
     const parts = [];
-    if (typeof obj.text === 'string') parts.push(obj.text);
-    if (obj.translate) parts.push(String(obj.translate));
-    if (Array.isArray(obj.with)) parts.push(obj.with.map(extractText).filter(Boolean).join(' '));
-    if (Array.isArray(obj.extra)) parts.push(obj.extra.map(extractText).filter(Boolean).join(''));
-    return parts.join('').trim() || safeJson(obj);
+    if (typeof obj.text === 'string' && obj.text) parts.push(obj.text);
+    if (Array.isArray(obj.with) && obj.with.length) {
+      parts.push(obj.with.map(extractText).filter(Boolean).join(' '));
+    } else if (obj.translate) {
+      parts.push(String(obj.translate));
+    }
+    if (Array.isArray(obj.extra) && obj.extra.length) {
+      parts.push(obj.extra.map(extractText).filter(Boolean).join(''));
+    }
+    return parts.join(' ').trim() || safeJson(obj);
   }
   return String(val);
 }
@@ -179,11 +191,14 @@ let spawnAuthTimer = null;
 let manualHoldOffline = false;
 let forceStayOnline = false;
 let pendingScheduledLogout = false;
+let pendingManualLogout = false;
 let autoSleep = true;
 let autoDefend = cfg.autoDefend;
 let pvpMode = cfg.pvpMode;
+let combatAllowCrits = cfg.pvpCrits;
 
 let isEating = false;
+let isEquippingArmor = false;
 let isFighting = false;
 let isTryingToSleep = false;
 let lastSleepAttempt = 0;
@@ -207,12 +222,12 @@ let entitySwingMap = new Map();
 // Pro combat state
 let combatTarget = null;
 let combatRetreating = false;
-let combatTickBusy = false;
 let combatLastAttackAt = 0;
 let combatNextAttackAt = 0;
-let combatWtapUntil = 0;
+let combatSprintResetUntil = 0;
 let combatStrafeDir = Math.random() < 0.5 ? 'left' : 'right';
 let combatStrafeSwitchAt = 0;
+let combatLastStrafeFlipAt = 0;
 let combatAimDrift = { x: 0, y: 0, z: 0, nextAt: 0 };
 let combatTargetShieldBrokenUntil = 0;
 let combatBlocking = false;
@@ -223,6 +238,23 @@ let combatWantAxeUntil = 0;
 let combatLastDefendTrigger = 0;
 let combatLastHealAttempt = 0;
 let combatLostSightAt = 0;
+
+let combatEquipBusy = false;
+let combatPathActive = false;
+let combatClosingIn = true;
+let combatCritJumpActive = false;
+let combatJumpStartedAt = 0;
+let combatJumpHoldUntil = 0;
+let combatAirborneSince = 0;
+const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sprint'];
+let combatLastControl = {
+  forward: false,
+  back: false,
+  left: false,
+  right: false,
+  jump: false,
+  sprint: false,
+};
 
 let discordChannel = null;
 
@@ -366,7 +398,9 @@ function scheduleNextSession() {
     if (forceStayOnline || manualHoldOffline) return;
     if (isInCombat() || isFighting) {
       pendingScheduledLogout = true;
-      notify(`Scheduled break delayed — still in combat (${getCombatRemainingSec().toFixed(1)}s left). Will disconnect once safe.`);
+      notify(
+        `Scheduled break delayed — still in combat (${getCombatRemainingSec().toFixed(1)}s left). Will disconnect once safe.`
+      );
       return;
     }
     notify('Scheduled break — logging out.');
@@ -398,12 +432,14 @@ function scheduleReconnectAfterBreak() {
 function disconnectBot(holdOffline = true) {
   manualHoldOffline = holdOffline;
   pendingScheduledLogout = false;
+  pendingManualLogout = false;
   pendingHome = null;
-  stopCombat();
+  stopCombat(true);
   clearTimers();
   busy = false;
   isEating = false;
   isEquippingArmor = false;
+  combatEquipBusy = false;
   isTryingToSleep = false;
   currentMovements = null;
   combatUntil = 0;
@@ -537,10 +573,12 @@ async function equipPlayerHead() {
   if (!bot) return false;
   const equipped = bot.inventory.slots[5]; // Helmet slot — never replaced by combat gear
   if (equipped && equipped.name === 'player_head') return true;
+  if (isEating || combatEquipBusy) return false;
 
   const head = bot.inventory.items().find((i) => i.name === 'player_head');
   if (!head) return false;
 
+  combatEquipBusy = true;
   try {
     await bot.equip(head, 'head');
     console.log('[STEALTH] Equipped player_head (hidden from Locator Bar).');
@@ -548,8 +586,11 @@ async function equipPlayerHead() {
   } catch (err) {
     console.log('[STEALTH] Could not equip player_head:', err.message);
     return false;
+  } finally {
+    combatEquipBusy = false;
   }
 }
+
 // ---------------- Auto-Armor (keeps helmet slot reserved for player_head) ----------------
 const ARMOR_SLOTS = [
   { slotIndex: 6, dest: 'torso', suffix: '_chestplate' },
@@ -565,8 +606,6 @@ const ARMOR_TIER_SCORE = {
   golden: 200,
   leather: 100,
 };
-
-let isEquippingArmor = false;
 
 function getArmorScore(item, suffix) {
   if (!item || !item.name || !item.name.endsWith(suffix)) return 0;
@@ -584,13 +623,16 @@ function getArmorScore(item, suffix) {
   return score;
 }
 
-async function equipBestArmor() {
-  if (!bot || isEating || isEquippingArmor) return [];
+async function equipBestArmor({ allowInCombat = false } = {}) {
+  if (!bot || isEating || isEquippingArmor || combatEquipBusy) return [];
+  if (isFighting && !allowInCombat) return [];
   isEquippingArmor = true;
+  combatEquipBusy = true;
   const equippedNow = [];
 
   try {
     for (const { slotIndex, dest, suffix } of ARMOR_SLOTS) {
+      if (!bot) break;
       const current = bot.inventory.slots[slotIndex];
       const currentScore = getArmorScore(current, suffix);
 
@@ -612,6 +654,7 @@ async function equipBestArmor() {
       }
     }
   } finally {
+    combatEquipBusy = false;
     isEquippingArmor = false;
   }
   return equippedNow;
@@ -627,7 +670,7 @@ const BANNED_FOODS = new Set([
 ]);
 
 async function eatBestItem(preferGapple = false) {
-  if (!bot || isEating || !bot.entity || bot.isSleeping) return false;
+  if (!bot || isEating || combatEquipBusy || !bot.entity || bot.isSleeping) return false;
 
   const inv = bot.inventory.items();
   let chosen = null;
@@ -648,6 +691,7 @@ async function eatBestItem(preferGapple = false) {
 
   const prevSlot = bot.quickBarSlot;
   isEating = true;
+  combatEquipBusy = true;
   if (combatBlocking) {
     try { bot.deactivateItem(); } catch {}
     combatBlocking = false;
@@ -656,20 +700,23 @@ async function eatBestItem(preferGapple = false) {
     await bot.equip(chosen, 'hand');
     await bot.consume();
     console.log(`[EAT] Ate ${chosen.name} (food=${bot.food}, hp=${bot.health})`);
+    combatNextAttackAt = Math.max(combatNextAttackAt, Date.now() + Math.floor(rand(150, 260)));
     return true;
   } catch (err) {
     console.log('[EAT] Consume interrupted:', err.message);
     return false;
   } finally {
+    combatEquipBusy = false;
     isEating = false;
-    try { bot.setQuickBarSlot(prevSlot); } catch {}
+    if (bot) {
+      try { bot.setQuickBarSlot(prevSlot); } catch {}
+    }
   }
 }
 
 async function checkAutoEat() {
-  if (!bot || !authDone || isEating || !bot.entity || bot.isSleeping) return;
+  if (!bot || !authDone || isEating || combatEquipBusy || !bot.entity || bot.isSleeping) return;
   if (isFighting) {
-    // Mid-fight: only eat golden apple if HP drops below 12 (handled gently)
     if (bot.health <= 12 && Date.now() - combatLastHealAttempt > 4500) {
       combatLastHealAttempt = Date.now();
       const gap = bot.inventory
@@ -704,6 +751,17 @@ const AXE_TIERS = [
   'golden_axe',
   'wooden_axe',
 ];
+const HAZARD_BLOCKS = new Set([
+  'lava',
+  'flowing_lava',
+  'fire',
+  'soul_fire',
+  'magma_block',
+  'cactus',
+  'sweet_berry_bush',
+  'powder_snow',
+  'wither_rose',
+]);
 
 function getWeaponCooldownMs(item) {
   const name = item?.name || '';
@@ -740,9 +798,13 @@ function isTargetBlockingWithShield(entity) {
 
 function hasFloorBelow(pos) {
   if (!bot) return true;
-  for (let dy = -1; dy >= -3; dy--) {
+  // -0.25 catches bottom slabs directly beneath feet as well as full blocks below
+  for (const dy of [-0.25, -1.25, -2.25]) {
     const b = bot.blockAt(pos.offset(0, dy, 0));
-    if (b && b.boundingBox === 'block') return true;
+    if (!b || HAZARD_BLOCKS.has(b.name)) continue;
+    if (b.boundingBox === 'block' || (Array.isArray(b.shapes) && b.shapes.length > 0)) {
+      return true;
+    }
   }
   return false;
 }
@@ -753,7 +815,12 @@ function hasLineOfSight(eyePos, targetPos) {
     const dir = targetPos.minus(eyePos);
     const dist = dir.norm();
     if (dist < 0.2) return true;
-    const hit = bot.world.raycast(eyePos, dir.normalize(), Math.max(0.1, dist - 0.35));
+    const hit = bot.world.raycast(
+      eyePos,
+      dir.normalize(),
+      Math.max(0.1, dist - 0.35),
+      (b) => b.boundingBox === 'block'
+    );
     return !hit;
   } catch {
     return true;
@@ -761,9 +828,9 @@ function hasLineOfSight(eyePos, targetPos) {
 }
 
 async function maintainCombatOffhand() {
-  if (!bot || isEating) return;
+  if (!bot || isEating || combatEquipBusy) return;
   const now = Date.now();
-  if (now - combatLastOffhandCheck < 900) return;
+  if (now - combatLastOffhandCheck < 950) return;
   combatLastOffhandCheck = now;
 
   const offhand = bot.inventory.slots[45];
@@ -771,11 +838,14 @@ async function maintainCombatOffhand() {
   const totem = cfg.autoTotem ? inv.find((i) => i.name === 'totem_of_undying') : null;
   const shield = inv.find((i) => i.name === 'shield');
 
-  // Prefer Totem of Undying in PvP or when below 16 HP; otherwise Shield
   const shouldTotem =
     Boolean(totem) &&
     ((combatTarget && combatTarget.type === 'player') || bot.health <= 16);
 
+  if (shouldTotem && offhand?.name === 'totem_of_undying') return;
+  if (!shouldTotem && (!shield || offhand?.name === 'shield' || offhand?.name === 'totem_of_undying')) return;
+
+  combatEquipBusy = true;
   try {
     if (shouldTotem && offhand?.name !== 'totem_of_undying') {
       if (combatBlocking) {
@@ -786,13 +856,16 @@ async function maintainCombatOffhand() {
     } else if (!shouldTotem && shield && offhand?.name !== 'shield' && offhand?.name !== 'totem_of_undying') {
       await bot.equip(shield, 'off-hand');
     }
-  } catch {}
+  } catch {
+  } finally {
+    combatEquipBusy = false;
+  }
 }
 
 async function maintainCombatWeapon(target) {
-  if (!bot || isEating) return;
+  if (!bot || isEating || combatEquipBusy) return;
   const now = Date.now();
-  if (now - combatLastWeaponCheck < 180) return;
+  if (now - combatLastWeaponCheck < 250) return;
   combatLastWeaponCheck = now;
 
   const bestSword = getBestItemByOrder(SWORD_TIERS);
@@ -809,11 +882,14 @@ async function maintainCombatWeapon(target) {
   }
 
   if (desired && bot.heldItem?.name !== desired.name) {
+    combatEquipBusy = true;
     try {
       await bot.equip(desired, 'hand');
-      // Human-like tiny delay after swapping weapon
-      combatNextAttackAt = Math.max(combatNextAttackAt, now + Math.floor(rand(110, 210)));
-    } catch {}
+      combatNextAttackAt = Math.max(combatNextAttackAt, Date.now() + Math.floor(rand(110, 210)));
+    } catch {
+    } finally {
+      combatEquipBusy = false;
+    }
   }
 }
 
@@ -830,29 +906,72 @@ function smoothLookToward(targetPos, maxStepDeg) {
 
   const dYaw = wrapAngle(desiredYaw - bot.entity.yaw);
   const dPitch = desiredPitch - bot.entity.pitch;
-  const maxStepRad = (maxStepDeg * Math.PI) / 180;
 
-  // Ease smoothly with slight mouse-like jitter
-  const gain = pvpMode === 'aggressive' ? 0.55 : 0.4;
-  const stepYaw = Math.max(-maxStepRad, Math.min(maxStepRad, dYaw * gain)) + rand(-0.006, 0.006);
-  const stepPitch = Math.max(-maxStepRad * 0.75, Math.min(maxStepRad * 0.75, dPitch * gain)) + rand(-0.004, 0.004);
+  // Skip tiny duplicate look packets when already aimed closely at the target
+  if (Math.abs(dYaw) < 0.015 && Math.abs(dPitch) < 0.015) {
+    return (Math.hypot(dYaw, dPitch) * 180) / Math.PI;
+  }
+
+  const maxStepRad = (maxStepDeg * Math.PI) / 180;
+  const gain = pvpMode === 'aggressive' ? 0.35 : 0.25;
+  const stepYaw = Math.max(-maxStepRad, Math.min(maxStepRad, dYaw * gain));
+  const stepPitch = Math.max(-maxStepRad * 0.75, Math.min(maxStepRad * 0.75, dPitch * gain));
 
   const nextYaw = bot.entity.yaw + stepYaw;
   const nextPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, bot.entity.pitch + stepPitch));
   bot.look(nextYaw, nextPitch, true).catch(() => {});
 
-  const remainingDeg = (Math.hypot(dYaw - stepYaw, dPitch - stepPitch) * 180) / Math.PI;
-  return remainingDeg;
+  return (Math.hypot(dYaw - stepYaw, dPitch - stepPitch) * 180) / Math.PI;
+}
+
+function resetMoveCache() {
+  combatLastControl = {
+    forward: false,
+    back: false,
+    left: false,
+    right: false,
+    jump: false,
+    sprint: false,
+  };
 }
 
 function setMoveControls(forward, back, left, right, jump, sprint) {
   if (!bot) return;
-  bot.setControlState('forward', Boolean(forward));
-  bot.setControlState('back', Boolean(back));
-  bot.setControlState('left', Boolean(left));
-  bot.setControlState('right', Boolean(right));
-  bot.setControlState('jump', Boolean(jump));
-  bot.setControlState('sprint', Boolean(sprint));
+  const next = {
+    forward: Boolean(forward),
+    back: Boolean(back),
+    left: Boolean(left),
+    right: Boolean(right),
+    jump: Boolean(jump),
+    sprint: Boolean(sprint),
+  };
+  for (const key of CONTROL_KEYS) {
+    if (combatLastControl[key] !== next[key]) {
+      combatLastControl[key] = next[key];
+      bot.setControlState(key, next[key]);
+    }
+  }
+}
+
+function resetCombatFlags() {
+  combatPathActive = false;
+  combatClosingIn = true;
+  combatCritJumpActive = false;
+  combatJumpStartedAt = 0;
+  combatJumpHoldUntil = 0;
+  combatAirborneSince = 0;
+  combatSprintResetUntil = 0;
+  combatLastAttackAt = 0;
+  combatNextAttackAt = 0;
+  combatLastStrafeFlipAt = Date.now();
+  combatLostSightAt = 0;
+  combatTargetShieldBrokenUntil = 0;
+  combatWantAxeUntil = 0;
+  combatBlockStartedAt = 0;
+  combatLastOffhandCheck = 0;
+  combatLastWeaponCheck = 0;
+  combatLastDefendTrigger = 0;
+  combatLastHealAttempt = 0;
 }
 
 function startCombat(target, retreatFirst = false) {
@@ -862,35 +981,43 @@ function startCombat(target, retreatFirst = false) {
   bot.pathfinder.setGoal(null);
   try { bot.collectBlock.cancelTask(); } catch {}
 
+  bot.clearControlStates();
+  resetMoveCache();
+  resetCombatFlags();
+
   combatTarget = target;
   combatRetreating = Boolean(retreatFirst);
   isFighting = true;
   busy = true;
-  combatLostSightAt = 0;
-  combatStrafeSwitchAt = Date.now() + Math.floor(rand(1200, 2600));
-  combatNextAttackAt = Date.now() + Math.floor(rand(160, 320));
-  console.log(`[COMBAT] Engaging ${target.username || target.name} (mode=${pvpMode}, retreat=${combatRetreating})`);
+  combatStrafeSwitchAt = Date.now() + Math.floor(rand(1500, 3200));
+  combatNextAttackAt = Date.now() + Math.floor(rand(180, 340));
+  console.log(`[COMBAT] Engaging ${target.username || target.name} (mode=${pvpMode}, crits=${combatAllowCrits}, retreat=${combatRetreating})`);
   return true;
 }
 
-function stopCombat() {
+function stopCombat(skipEquip = false) {
   if (combatBlocking && bot) {
     try { bot.deactivateItem(); } catch {}
   }
   combatBlocking = false;
+  resetCombatFlags();
   const wasFighting = isFighting;
   combatTarget = null;
   combatRetreating = false;
   isFighting = false;
   if (wasFighting) busy = false;
   if (bot) {
+    bot.pathfinder.setGoal(null);
     bot.clearControlStates();
-    equipPlayerHead().catch(() => {});
+    resetMoveCache();
+    if (!skipEquip) {
+      equipPlayerHead().catch(() => {});
+    }
   }
 }
 
-async function runCombatTick() {
-  if (!bot || !bot.entity || !isFighting || combatTickBusy) return;
+function runCombatTick() {
+  if (!bot || !bot.entity || !isFighting) return;
   const target = combatTarget;
 
   if (!target || !target.isValid) {
@@ -904,14 +1031,23 @@ async function runCombatTick() {
   const eyePos = botPos.offset(0, 1.62, 0);
   const dist = botPos.distanceTo(target.position);
 
-  // Stop chasing if target escapes far away
   if (dist > 30) {
     stopCombat();
-    notify('Target ran out of range (>30 blocks) — disengaging.');
+    notify('Target ran out of range (over 30 blocks) — disengaging.');
     return;
   }
 
-  // Decide whether to retreat (queued /home OR very low HP with no totem/gapple)
+  // Track grounded vs airborne state accurately
+  if (bot.entity.onGround) {
+    combatAirborneSince = 0;
+    if (combatCritJumpActive && now - combatJumpStartedAt > 250) {
+      combatCritJumpActive = false;
+      combatJumpStartedAt = 0;
+    }
+  } else if (!combatAirborneSince) {
+    combatAirborneSince = now;
+  }
+
   const hasHealOrTotem = bot.inventory
     .items()
     .some((i) => i.name === 'golden_apple' || i.name === 'enchanted_golden_apple' || i.name === 'totem_of_undying');
@@ -919,205 +1055,230 @@ async function runCombatTick() {
     combatRetreating = true;
   }
 
-  combatTickBusy = true;
-  try {
-    await maintainCombatOffhand();
+  // Fire equip helpers asynchronously so movement/look never stall waiting on server packets
+  maintainCombatOffhand().catch(() => {});
 
-    // Update subtle hand aim drift every 0.4–0.9s
-    if (now >= combatAimDrift.nextAt) {
-      combatAimDrift = {
-        x: rand(-0.14, 0.14),
-        y: rand(-0.12, 0.16),
-        z: rand(-0.14, 0.14),
-        nextAt: now + Math.floor(rand(400, 900)),
-      };
+  if (now >= combatAimDrift.nextAt) {
+    combatAimDrift = {
+      x: rand(-0.1, 0.1),
+      y: rand(-0.1, 0.12),
+      z: rand(-0.1, 0.1),
+      nextAt: now + Math.floor(rand(550, 1100)),
+    };
+  }
+
+  const maxTurnDeg = pvpMode === 'aggressive' ? 12 : 8; // smooth turn cap (~160-240 deg/s)
+
+  // ---- RETREAT MODE ----
+  if (combatRetreating) {
+    if (combatPathActive) {
+      bot.pathfinder.setGoal(null);
+      combatPathActive = false;
+      bot.clearControlStates();
+      resetMoveCache();
+    }
+    if (combatBlocking && now - combatBlockStartedAt > 1200) {
+      try { bot.deactivateItem(); } catch {}
+      combatBlocking = false;
     }
 
-    // ---- RETREAT MODE (survive until combat tag ends or /home runs) ----
-    if (combatRetreating) {
-      if (combatBlocking && now - combatBlockStartedAt > 1200) {
-        try { bot.deactivateItem(); } catch {}
-        combatBlocking = false;
-      }
-
-      // Face away from attacker with slight weave
-      const awayDx = botPos.x - target.position.x;
-      const awayDz = botPos.z - target.position.z;
-      const awayPoint = botPos.offset(awayDx * 3, 1.4, awayDz * 3);
-      smoothLookToward(awayPoint, pvpMode === 'aggressive' ? 24 : 17);
-
-      const safeForward = hasFloorBelow(
-        botPos.offset(
-          -Math.sin(bot.entity.yaw) * 1.4,
-          0,
-          -Math.cos(bot.entity.yaw) * 1.4
-        )
-      );
-
-      // Jump-sprint away if safe; don't walk off sky base cliff
-      const wantJump = safeForward && bot.entity.onGround && !isNearHome(cfg.skyHome, 25) && !isEating;
-      setMoveControls(safeForward, false, false, false, wantJump, safeForward && !isEating);
-
-      // Hold shield if enemy gets close while running out of tag
-      if (
-        !isEating &&
-        !combatBlocking &&
-        dist < 3.6 &&
-        bot.inventory.slots[45]?.name === 'shield'
-      ) {
-        try {
-          bot.activateItem(true);
-          combatBlocking = true;
-          combatBlockStartedAt = now;
-        } catch {}
-      }
-      return;
+    let awayDx = botPos.x - target.position.x;
+    let awayDz = botPos.z - target.position.z;
+    if (Math.hypot(awayDx, awayDz) < 0.05) {
+      awayDx = -Math.sin(bot.entity.yaw);
+      awayDz = -Math.cos(bot.entity.yaw);
     }
+    smoothLookToward(botPos.offset(awayDx * 3, 1.4, awayDz * 3), maxTurnDeg + 2);
 
-    // ---- ENGAGE MODE ----
-    await maintainCombatWeapon(target);
-
-    const aimY = (target.height || 1.8) * 0.72 + combatAimDrift.y;
-    const aimPoint = target.position.offset(combatAimDrift.x, aimY, combatAimDrift.z);
-    const maxTurnDeg = pvpMode === 'aggressive' ? 26 : 18;
-    const angleErrDeg = smoothLookToward(aimPoint, maxTurnDeg);
-
-    // Randomize A/D strafe switches every 1.4–3.2s
-    if (now >= combatStrafeSwitchAt) {
-      combatStrafeDir = combatStrafeDir === 'left' ? 'right' : 'left';
-      combatStrafeSwitchAt = now + Math.floor(rand(1400, 3200));
-    }
-
-    // Ledge-safety check before strafing (keeps bot from falling off sky base or cliffs)
-    const rightVecX = Math.cos(bot.entity.yaw);
-    const rightVecZ = -Math.sin(bot.entity.yaw);
-    const strafeSign = combatStrafeDir === 'left' ? -1 : 1;
-    const strafeDest = botPos.offset(rightVecX * strafeSign * 1.3, 0, rightVecZ * strafeSign * 1.3);
-    if (!hasFloorBelow(strafeDest)) {
-      combatStrafeDir = combatStrafeDir === 'left' ? 'right' : 'left';
-    }
-
-    const fwdDest = botPos.offset(-Math.sin(bot.entity.yaw) * 1.3, 0, -Math.cos(bot.entity.yaw) * 1.3);
-    const safeFwd = !isNearHome(cfg.skyHome, 25) || hasFloorBelow(fwdDest);
-
-    // W-tap sprint reset window after hitting
-    const inWtap = now < combatWtapUntil;
-    const tooClose = dist < 1.85;
-    const shouldMoveForward = !tooClose && safeFwd && dist > 2.45 && !inWtap;
-    const shouldSTap = tooClose && !isNearHome(cfg.skyHome, 25);
-    const shouldStrafe = dist < 5.5 && !isEating;
-
-    // Jump crits: hop when grounded, within range, cooldown nearly ready, and not blocking/eating
-    const msUntilSwing = combatNextAttackAt - now;
-    const targetBlocking = isTargetBlockingWithShield(target);
-    const critChance = pvpMode === 'aggressive' ? 0.85 : 0.65;
-    const canJumpCrit =
-      !isEating &&
-      !combatBlocking &&
-      !targetBlocking &&
-      bot.entity.onGround &&
-      dist >= 2.0 &&
-      dist <= 3.35 &&
-      msUntilSwing > 140 &&
-      msUntilSwing < 360 &&
-      Math.random() < critChance;
-
-    const shouldSprint =
-      shouldMoveForward &&
-      !inWtap &&
-      !isEating &&
-      !combatBlocking &&
-      bot.food > 6;
-
-    setMoveControls(
-      shouldMoveForward,
-      shouldSTap,
-      shouldStrafe && combatStrafeDir === 'left',
-      shouldStrafe && combatStrafeDir === 'right',
-      canJumpCrit || (shouldMoveForward && bot.entity.isCollidedHorizontally && bot.entity.onGround),
-      shouldSprint
+    const safeForward = hasFloorBelow(
+      botPos.offset(-Math.sin(bot.entity.yaw) * 1.4, 0, -Math.cos(bot.entity.yaw) * 1.4)
     );
+    const wantJump = safeForward && bot.entity.onGround && !isNearHome(cfg.skyHome, 25) && !isEating;
+    setMoveControls(safeForward, false, false, false, wantJump, safeForward && !isEating);
 
-    // Brief shield raise while waiting on long cooldown (only if holding shield)
-    const hasShield = bot.inventory.slots[45]?.name === 'shield';
-    if (
-      !isEating &&
-      hasShield &&
-      !combatBlocking &&
-      dist < 3.8 &&
-      msUntilSwing > 320 &&
-      Math.random() < 0.35
-    ) {
+    if (!isEating && !combatBlocking && dist < 3.6 && bot.inventory.slots[45]?.name === 'shield') {
       try {
         bot.activateItem(true);
         combatBlocking = true;
         combatBlockStartedAt = now;
       } catch {}
-    } else if (combatBlocking && (msUntilSwing <= 160 || dist > 4.6 || now - combatBlockStartedAt > 750)) {
-      try { bot.deactivateItem(); } catch {}
-      combatBlocking = false;
     }
+    return;
+  }
 
-    // Line-of-sight & reach & crosshair gate before attacking
-    const canSee = hasLineOfSight(eyePos, aimPoint);
-    if (!canSee) {
-      if (!combatLostSightAt) combatLostSightAt = now;
-      if (now - combatLostSightAt > 4500) {
-        // Walk around corner briefly via pathfinder? Fall back to disengaging cleanly
-        bot.pathfinder.setGoal(new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2), true);
+  // ---- ENGAGE MODE ----
+  maintainCombatWeapon(target).catch(() => {});
+
+  const aimY = (target.height || 1.8) * 0.72 + combatAimDrift.y;
+  const aimPoint = target.position.offset(combatAimDrift.x, aimY, combatAimDrift.z);
+  const angleErrDeg = smoothLookToward(aimPoint, maxTurnDeg);
+
+  // Check line of sight without letting pathfinder fight manual controls
+  const canSee = hasLineOfSight(eyePos, aimPoint);
+  if (canSee) {
+    combatLostSightAt = 0;
+    if (combatPathActive) {
+      bot.pathfinder.setGoal(null);
+      combatPathActive = false;
+      bot.clearControlStates();
+      resetMoveCache();
+    }
+  } else {
+    if (!combatLostSightAt) combatLostSightAt = now;
+    if (now - combatLostSightAt > 2500) {
+      if (!combatPathActive) {
+        combatPathActive = true;
+        bot.pathfinder.setGoal(
+          new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2),
+          true
+        );
       }
       return;
     }
-    combatLostSightAt = 0;
+  }
 
-    const maxReach = pvpMode === 'aggressive' ? 2.98 : 2.9;
-    const isFallingForCrit = !bot.entity.onGround && bot.entity.velocity.y < -0.05;
-    const readyToSwing =
-      !isEating &&
-      !combatBlocking &&
-      now >= combatNextAttackAt &&
-      dist <= maxReach &&
-      angleErrDeg <= (pvpMode === 'aggressive' ? 28 : 22);
+  // Switch strafe smoothly every 1.6-3.4s
+  if (now >= combatStrafeSwitchAt) {
+    combatStrafeDir = combatStrafeDir === 'left' ? 'right' : 'left';
+    combatStrafeSwitchAt = now + Math.floor(rand(1600, 3400));
+    combatLastStrafeFlipAt = now;
+  }
 
-    // If airborne from a crit jump, wait a tiny moment to swing on the way down (max +160 ms)
-    const waitForFallingCrit =
-      !bot.entity.onGround &&
-      !isFallingForCrit &&
-      bot.entity.velocity.y > -0.05 &&
-      now - combatNextAttackAt < 160;
+  // Ledge-safe strafe check with 600ms cooldown so it does not jitter on slabs/stairs
+  const rightVecX = Math.cos(bot.entity.yaw);
+  const rightVecZ = -Math.sin(bot.entity.yaw);
+  const strafeSign = combatStrafeDir === 'left' ? -1 : 1;
+  const strafeDest = botPos.offset(rightVecX * strafeSign * 1.3, 0, rightVecZ * strafeSign * 1.3);
+  if (!hasFloorBelow(strafeDest) && now - combatLastStrafeFlipAt > 600) {
+    combatStrafeDir = combatStrafeDir === 'left' ? 'right' : 'left';
+    combatLastStrafeFlipAt = now;
+  }
 
-    if (readyToSwing && !waitForFallingCrit) {
-      const heldName = bot.heldItem?.name || '';
-      const baseCd = getWeaponCooldownMs(bot.heldItem);
-      // Human-like cooldown variance (~93%–112% in legit mode, occasional small hesitation)
-      const jitter =
-        pvpMode === 'aggressive'
-          ? rand(-20, 45)
-          : Math.random() < 0.08
-            ? rand(90, 220)
-            : rand(-15, 95);
+  const fwdDest = botPos.offset(-Math.sin(bot.entity.yaw) * 1.3, 0, -Math.cos(bot.entity.yaw) * 1.3);
+  const safeFwd = !isNearHome(cfg.skyHome, 25) || hasFloorBelow(fwdDest);
 
+  // Hysteresis band prevents stop-start stuttering around a single distance threshold
+  if (dist > 2.85) combatClosingIn = true;
+  else if (dist < 2.1) combatClosingIn = false;
+
+  const shouldMoveForward = safeFwd && combatClosingIn;
+  const shouldSTap = dist < 1.55 && !isNearHome(cfg.skyHome, 25);
+  const shouldStrafe = dist < 5.5 && !isEating;
+
+  // Deliberate full jump arc for crits (only if PVP_CRITS is enabled)
+  const msUntilSwing = combatNextAttackAt - now;
+  const targetBlocking = isTargetBlockingWithShield(target);
+  const critChance = pvpMode === 'aggressive' ? 0.65 : 0.45;
+  if (
+    combatAllowCrits &&
+    !combatCritJumpActive &&
+    !isEating &&
+    !combatBlocking &&
+    !targetBlocking &&
+    !bot.entity.isInWater &&
+    !bot.entity.isInLava &&
+    bot.entity.onGround &&
+    dist >= 2.1 &&
+    dist <= 3.15 &&
+    msUntilSwing > 150 &&
+    msUntilSwing < 400 &&
+    Math.random() < critChance
+  ) {
+    combatCritJumpActive = true;
+    combatJumpStartedAt = now;
+    combatJumpHoldUntil = now + 180; // hold jump ~180ms so the jump arc is clearly visible
+  }
+
+  const wantJump =
+    now < combatJumpHoldUntil ||
+    (shouldMoveForward && bot.entity.isCollidedHorizontally && bot.entity.onGround);
+
+  // Drop sprint briefly (55-90ms) after hitting or during crit fall without cutting forward
+  const inSprintReset = now < combatSprintResetUntil;
+  const fallingInCritJump =
+    combatCritJumpActive && !bot.entity.onGround && bot.entity.velocity.y < 0;
+  const shouldSprint =
+    shouldMoveForward &&
+    !inSprintReset &&
+    !fallingInCritJump &&
+    !isEating &&
+    !combatBlocking &&
+    bot.food > 6;
+
+  setMoveControls(
+    shouldMoveForward,
+    shouldSTap,
+    shouldStrafe && combatStrafeDir === 'left',
+    shouldStrafe && combatStrafeDir === 'right',
+    wantJump,
+    shouldSprint
+  );
+
+  // Brief shield raise while waiting on long cooldown
+  const hasShield = bot.inventory.slots[45]?.name === 'shield';
+  if (!isEating && hasShield && !combatBlocking && dist < 3.8 && msUntilSwing > 360 && Math.random() < 0.25) {
+    try {
+      bot.activateItem(true);
+      combatBlocking = true;
+      combatBlockStartedAt = now;
+    } catch {}
+  } else if (combatBlocking && (msUntilSwing <= 180 || dist > 4.6 || now - combatBlockStartedAt > 700)) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+  }
+
+  // Never swing through walls
+  if (!canSee) return;
+
+  // Crit gate: only swing airborne if WE initiated a visible jump at least 240ms ago and are falling
+  const validAirCrit =
+    combatAllowCrits &&
+    combatCritJumpActive &&
+    !bot.entity.isInWater &&
+    !bot.entity.isInLava &&
+    !bot.getControlState('sprint') &&
+    now - combatJumpStartedAt >= 240 &&
+    bot.entity.velocity.y < -0.08;
+  const stuckAirFallback = combatAirborneSince > 0 && now - combatAirborneSince > 700;
+  const allowedSwingState = bot.entity.onGround || validAirCrit || stuckAirFallback;
+
+  const maxReach = pvpMode === 'aggressive' ? 2.95 : 2.88;
+  const readyToSwing =
+    !isEating &&
+    !combatBlocking &&
+    allowedSwingState &&
+    now >= combatNextAttackAt &&
+    dist <= maxReach &&
+    angleErrDeg <= (pvpMode === 'aggressive' ? 24 : 18);
+
+  if (readyToSwing && target.isValid) {
+    const heldName = bot.heldItem?.name || '';
+    const baseCd = getWeaponCooldownMs(bot.heldItem);
+    const jitter =
+      pvpMode === 'aggressive'
+        ? rand(-15, 45)
+        : Math.random() < 0.1
+          ? rand(80, 190)
+          : rand(-10, 90);
+
+    try {
       bot.attack(target);
-      combatLastAttackAt = now;
-      combatNextAttackAt = now + Math.max(240, Math.floor(baseCd + jitter));
-
-      // W-tap sprint reset after hit for stronger knockback
-      combatWtapUntil = now + Math.floor(rand(80, 155));
-
-      // Tag combat if hitting a player (or mob when COMBAT_TAG_MOBS=true)
-      if (target.type === 'player' || cfg.combatTagMobs) {
-        tagCombat(`hit ${target.username || target.name}`, null, true);
-      }
-
-      // If we swung an axe at a blocking shield, mark shield disabled for ~4.6s & switch back to sword
-      if (heldName.endsWith('_axe') && targetBlocking) {
-        combatTargetShieldBrokenUntil = now + 4600;
-        combatWantAxeUntil = 0;
-        combatLastWeaponCheck = 0; // switch back to sword on next tick
-      }
+    } catch {
+      return;
     }
-  } finally {
-    combatTickBusy = false;
+    combatLastAttackAt = now;
+    combatNextAttackAt = now + Math.max(240, Math.floor(baseCd + jitter));
+    combatSprintResetUntil = now + Math.floor(rand(55, 90));
+
+    if (target.type === 'player' || cfg.combatTagMobs) {
+      tagCombat(`hit ${target.username || target.name}`, null, true);
+    }
+
+    if (heldName.endsWith('_axe') && targetBlocking) {
+      combatTargetShieldBrokenUntil = now + 4600;
+      combatWantAxeUntil = 0;
+      combatLastWeaponCheck = 0;
+    }
   }
 }
 
@@ -1142,6 +1303,7 @@ async function sortNearbyChests() {
   let movedCount = 0;
 
   for (const pos of positions) {
+    if (!bot?.entity) break;
     const key = `${pos.x},${pos.y},${pos.z}`;
     if (visited.has(key)) continue;
     visited.add(key);
@@ -1154,6 +1316,7 @@ async function sortNearbyChests() {
       }
     }
 
+    if (!bot?.entity) break;
     const block = bot.blockAt(pos);
     if (!block) continue;
 
@@ -1167,6 +1330,7 @@ async function sortNearbyChests() {
         .filter((i) => existingTypes.has(i.type) && !KEEP_ITEMS_RE.test(i.name));
 
       for (const item of toDeposit) {
+        if (!bot?.entity) break;
         try {
           await container.deposit(item.type, null, item.count);
           movedCount += item.count;
@@ -1176,11 +1340,14 @@ async function sortNearbyChests() {
       container.close();
       await randDelay(250, 420);
     } catch {
-      if (container) container.close();
+      if (container) {
+        try { container.close(); } catch {}
+      }
     }
   }
 
   await equipPlayerHead();
+  await equipBestArmor();
   return `Checked ${scanned} chest(s) and deposited ${movedCount} matching item(s).`;
 }
 
@@ -1188,6 +1355,7 @@ async function sortNearbyChests() {
 async function trySleep(isAuto = false) {
   if (!bot?.entity) return 'Bot is offline.';
   if (isInCombat()) return `Cannot sleep while in combat (${getCombatRemainingSec().toFixed(1)}s left).`;
+  if (isFighting) return 'Cannot sleep while fighting.';
   if (bot.isSleeping) return 'Already sleeping.';
   if (isTryingToSleep) return 'Already walking to a bed.';
 
@@ -1250,6 +1418,7 @@ function stopMovementForTeleport() {
   bot.pathfinder.setGoal(null);
   try { bot.collectBlock.cancelTask(); } catch {}
   bot.clearControlStates();
+  resetMoveCache();
 }
 
 async function captureServerMessagesWhile(fn) {
@@ -1287,7 +1456,7 @@ async function setHomeOnServer(rawName) {
 
     const replies = await captureServerMessagesWhile(async () => {
       await randDelay(250, 600);
-      bot.chat(`/sethome ${name}`);
+      if (bot) bot.chat(`/sethome ${name}`);
       await sleep(2200);
     });
 
@@ -1324,7 +1493,7 @@ async function goToHome(rawName, timeoutMs = 12000) {
   if (!name) return 'Usage: `!home base` (single word, no spaces or brackets).';
   if (!bot?.entity) return 'Bot is offline.';
 
-  // Combat-tag lockout: never spam /home while tagged — queue and retreat instead
+  // Combat-tag lockout: never send /home while tagged — queue and retreat instead
   if (isInCombat()) {
     pendingHome = name;
     if (isFighting) combatRetreating = true;
@@ -1351,7 +1520,7 @@ async function goToHome(rawName, timeoutMs = 12000) {
 
     const replies = await captureServerMessagesWhile(async () => {
       await randDelay(250, 600);
-      bot.chat(`/home ${name}`);
+      if (bot) bot.chat(`/home ${name}`);
 
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
@@ -1426,12 +1595,10 @@ function startCombatMonitor() {
     if (!bot?.entity || !authDone) return;
     const now = Date.now();
 
-    // Clean old swing entries
     for (const [id, ts] of entitySwingMap.entries()) {
       if (now - ts > 3000) entitySwingMap.delete(id);
     }
 
-    // Wait until combat tag expires + short safety buffer
     if (isInCombat() || now < combatSafeAfter) return;
 
     // 1. Fire queued /home command automatically once tag is cleared
@@ -1445,8 +1612,16 @@ function startCombatMonitor() {
       return;
     }
 
-    // 2. Run deferred scheduled logout safely once out of combat
-    if (pendingScheduledLogout && !isFighting && !forceStayOnline && !manualHoldOffline) {
+    // 2. Run deferred manual !leave (stays offline — does NOT auto-rejoin)
+    if (pendingManualLogout && !isFighting && !busy && !manualHoldOffline) {
+      pendingManualLogout = false;
+      notify('Combat tag cleared — disconnecting now (auto-rejoin paused).');
+      disconnectBot(true);
+      return;
+    }
+
+    // 3. Run deferred scheduled logout safely once out of combat
+    if (pendingScheduledLogout && !isFighting && !busy && !forceStayOnline && !manualHoldOffline) {
       pendingScheduledLogout = false;
       notify('Combat tag cleared — taking delayed scheduled break now.');
       disconnectBot(false);
@@ -1461,6 +1636,7 @@ function startBot() {
 
   manualHoldOffline = false;
   pendingScheduledLogout = false;
+  pendingManualLogout = false;
   pendingHome = null;
   combatUntil = 0;
   combatSafeAfter = 0;
@@ -1474,9 +1650,16 @@ function startBot() {
   lastAuthSent = 0;
   busy = false;
   isEating = false;
+  isEquippingArmor = false;
+  combatEquipBusy = false;
+  combatBlocking = false;
+  combatTarget = null;
+  combatRetreating = false;
   isFighting = false;
   isTryingToSleep = false;
   lastSleepAttempt = 0;
+  resetCombatFlags();
+  resetMoveCache();
 
   console.log(`[MC] Connecting to ${cfg.host}:${cfg.port} as ${cfg.username} (v${cfg.version})...`);
 
@@ -1486,6 +1669,7 @@ function startBot() {
     username: cfg.username,
     version: cfg.version,
     auth: cfg.auth,
+    checkTimeoutInterval: 60000,
   });
 
   bot = instance;
@@ -1497,7 +1681,7 @@ function startBot() {
     handleShowDialog(instance, packet);
   });
 
-  // Pro Combat loop runs on 20 TPS physicsTick
+  // Synchronous Pro Combat loop runs on 20 TPS physicsTick
   instance.on('physicsTick', () => {
     if (bot === instance && isFighting) {
       runCombatTick();
@@ -1511,6 +1695,23 @@ function startBot() {
     }
   });
 
+  // Reset combat state on death & re-equip stealth/armor on respawn
+  instance.on('death', () => {
+    if (bot !== instance) return;
+    stopCombat(true);
+    clearCombatTag('died');
+    pendingHome = null;
+    notify('Bot died — cleared combat tag and queued home.');
+  });
+
+  instance.on('respawn', async () => {
+    if (bot !== instance) return;
+    await sleep(800);
+    if (bot !== instance || !instance.entity) return;
+    await equipPlayerHead();
+    await equipBestArmor();
+  });
+
   // Detect hits on bot: trigger combat tag + human-delayed auto-defend
   instance.on('entityHurt', async (entity) => {
     if (bot !== instance || !instance.entity || entity.id !== instance.entity.id) return;
@@ -1519,7 +1720,6 @@ function startBot() {
     const now = Date.now();
     const myPos = instance.entity.position;
 
-    // Look for nearest player or mob within 6.2 blocks who swung recently
     const nearbyPlayer = instance.nearestEntity(
       (e) =>
         e.type === 'player' &&
@@ -1555,7 +1755,7 @@ function startBot() {
 
     combatLastDefendTrigger = now;
     await randDelay(220, 450); // Human reaction delay before fighting back
-    if (bot === instance && !isFighting && attacker.isValid) {
+    if (bot === instance && instance.entity && authDone && !isFighting && attacker.isValid) {
       const retreat = Boolean(pendingHome) || (attacker.type === 'player' && instance.health <= cfg.pvpRetreatHp);
       startCombat(attacker, retreat);
       notify(
@@ -1581,7 +1781,7 @@ function startBot() {
   });
 
   instance.once('spawn', async () => {
-    if (bot !== instance) return;
+    if (bot !== instance || !instance.entity) return;
 
     const movements = new Movements(instance);
     movements.canDig = true;
@@ -1601,12 +1801,13 @@ function startBot() {
     }, 3500);
 
     await randDelay(1000, 2200);
-    if (bot !== instance) return;
+    if (bot !== instance || !instance.entity) return;
 
     const hasHead = await equipPlayerHead();
     await equipBestArmor();
     startIdleBehavior();
     startCombatMonitor();
+    if (eatInterval) clearInterval(eatInterval);
     eatInterval = setInterval(checkAutoEat, 2500);
     scheduleNextSession();
 
@@ -1614,21 +1815,22 @@ function startBot() {
     const safety = isNearHome(cfg.skyHome, 25) ? 'ON (sky base)' : 'OFF';
     notify(
       `Online at (${pos.x}, ${pos.y}, ${pos.z}) | HP: ${instance.health} | Food: ${instance.food} | ` +
-        `Reg: ${isUserRegistered() ? 'yes' : 'no'} | PvP: ${pvpMode} | ` +
+        `Reg: ${isUserRegistered() ? 'yes' : 'no'} | PvP: ${pvpMode} | Crits: ${combatAllowCrits ? 'on' : 'off'} | ` +
         `Player head: ${hasHead ? 'EQUIPPED' : 'MISSING — drop me a player_head'} | Sky safety: ${safety}`
     );
   });
 
-  // Auto-equip player_head on pickup
+  // Auto-equip player_head & best armor on pickup
   instance.on('playerCollect', async (collector) => {
     if (bot === instance && collector?.username === instance.username) {
       await sleep(400);
+      if (bot !== instance || !instance.entity) return;
       await equipPlayerHead();
       await equipBestArmor();
     }
   });
 
-  // Cooldown-guarded auto-sleep (skips if in combat)
+  // Cooldown-guarded auto-sleep (skips if in combat or fighting)
   instance.on('time', () => {
     if (
       bot === instance &&
@@ -1703,6 +1905,7 @@ function startBot() {
         spawnAuthTimer = null;
       }
       await sleep(500);
+      if (bot !== instance || !instance.entity) return;
       await equipPlayerHead();
       await equipBestArmor();
       notify('Authenticated and ready to play.');
@@ -1715,6 +1918,8 @@ function startBot() {
       (lower.includes('wrong password') ||
         lower.includes('incorrect password') ||
         lower.includes('invalid password') ||
+        lower.includes('unsafe password') ||
+        lower.includes('password must') ||
         lower.includes('passwords do not match') ||
         lower.includes('password is too short') ||
         lower.includes('too many login attempts'))
@@ -1803,6 +2008,7 @@ function startBot() {
   });
 
   instance.on('kicked', (reason) => {
+    if (bot !== instance) return;
     const readable = extractText(reason);
     const lower = readable.toLowerCase();
     console.log('[MC] Kicked:', readable);
@@ -1820,23 +2026,25 @@ function startBot() {
   });
 
   instance.on('error', (err) => {
+    if (bot !== instance) return;
     console.log('[MC] Error:', err.message);
   });
 
   instance.on('end', (reason) => {
     console.log('[MC] Disconnected:', reason);
     if (bot !== instance) return;
+    stopCombat(true);
     bot = null;
     currentMovements = null;
     busy = false;
     isEating = false;
     isEquippingArmor = false;
-    isFighting = false;
-    combatTarget = null;
-    combatBlocking = false;
+    combatEquipBusy = false;
     isTryingToSleep = false;
     combatUntil = 0;
     pendingHome = null;
+    pendingScheduledLogout = false;
+    pendingManualLogout = false;
     clearTimers();
 
     if (!manualHoldOffline) {
@@ -1874,10 +2082,11 @@ discord.on('messageCreate', async (message) => {
   if (cmd === 'leave') {
     const force = parts[0] === 'force';
     if (!force && bot && isInCombat()) {
-      pendingScheduledLogout = true;
+      pendingManualLogout = true;
+      pendingScheduledLogout = false;
       return reply(
         `In combat (${getCombatRemainingSec().toFixed(1)}s left) — logging out now may kill the bot and drop gear! ` +
-          'Scheduled logout queued for once combat ends. Send `!leave force` to disconnect immediately.'
+          'Disconnect queued for once combat ends (auto-rejoin will stay paused). Send `!leave force` to disconnect immediately.'
       );
     }
     disconnectBot(true);
@@ -1888,6 +2097,7 @@ discord.on('messageCreate', async (message) => {
     forceStayOnline = !forceStayOnline;
     if (forceStayOnline) {
       pendingScheduledLogout = false;
+      pendingManualLogout = false;
       if (sessionTimer) {
         clearTimeout(sessionTimer);
         sessionTimer = null;
@@ -1910,7 +2120,7 @@ discord.on('messageCreate', async (message) => {
     return reply(
       `Pos: (${p.x}, ${p.y}, ${p.z}) | HP: ${bot.health} | Food: ${bot.food} | Helmet: \`${head}\` | Offhand: \`${off}\` | ` +
         `Auth: ${authDone ? 'done' : 'pending'} | Reg: ${isUserRegistered() ? 'yes' : 'no'} | ` +
-        `Combat: ${combatStr} | PvP: ${pvpMode}${qStr}`
+        `Combat: ${combatStr} | PvP: ${pvpMode} | Crits: ${combatAllowCrits ? 'on' : 'off'}${qStr}`
     );
   }
 
@@ -1934,6 +2144,17 @@ discord.on('messageCreate', async (message) => {
     }
     pvpMode = next;
     return reply(`PvP mode set to **${pvpMode}**.`);
+  }
+
+  if (cmd === 'crits') {
+    const next = (parts[0] || '').toLowerCase();
+    if (next !== 'on' && next !== 'off') {
+      return reply(`Jump-crits: **${combatAllowCrits ? 'ON' : 'OFF'}**. Usage: \`!crits on\` or \`!crits off\`.`);
+    }
+    combatAllowCrits = next === 'on';
+    combatCritJumpActive = false;
+    combatJumpHoldUntil = 0;
+    return reply(`Jump-crits set to **${combatAllowCrits ? 'ON' : 'OFF'}**.`);
   }
 
   if (cmd === 'autodefend') {
@@ -1965,8 +2186,8 @@ discord.on('messageCreate', async (message) => {
         '`!status` • `!join` • `!leave` (or `!leave force`) • `!stay` • `!inv`',
         '`!register` • `!login` • `!resetauth`',
         '`!follow` or `!follow Steve` • `!goto 100 64 -50` • `!stop`',
-        '`!kill Steve` or `!kill zombie` • `!retreat` • `!pvpmode legit` / `!pvpmode aggressive` • `!autodefend on` / `!autodefend off`',
-        '`!mine iron_ore 8` (add `--force` near sky base) • `!sleep` • `!autosleep on` / `!autosleep off` • `!sort` • `!wearhead`',
+        '`!kill Steve` or `!kill zombie` • `!retreat` • `!pvpmode legit` / `!pvpmode aggressive` • `!crits on` / `!crits off` • `!autodefend on` / `!autodefend off`',
+        '`!mine iron_ore 8` (add `--force` near sky base) • `!sleep` • `!autosleep on` / `!autosleep off` • `!sort` • `!wearhead` • `!weararmor`',
         '`!sethome base` • `!sethome ground` • `!home base` • `!home ground` • `!base` • `!ground` • `!cancelhome` • `!homes` • `!forgethome ground` • `!dig on` / `!dig off`',
         '`!tpa` or `!tpa Steve` • `!tpaccept` • `!raw /list`',
       ].join('\n')
@@ -1979,6 +2200,7 @@ discord.on('messageCreate', async (message) => {
   if (cmd === 'register') {
     if (!cfg.password) return reply('Set `BOT_PASSWORD` in `.env` first.');
     authFailedPause = false;
+    manualHoldOffline = false;
     lastAuthSent = Date.now();
     const regCmd = cfg.registerConfirm
       ? `/register ${cfg.password} ${cfg.password}`
@@ -1990,6 +2212,7 @@ discord.on('messageCreate', async (message) => {
   if (cmd === 'login') {
     if (!cfg.password) return reply('Set `BOT_PASSWORD` in `.env` first.');
     authFailedPause = false;
+    manualHoldOffline = false;
     lastAuthSent = Date.now();
     bot.chat(`/login ${cfg.password}`);
     return reply('Sent `/login` using `BOT_PASSWORD` from `.env`.');
@@ -2070,6 +2293,7 @@ discord.on('messageCreate', async (message) => {
       const targets = positions.map((p) => bot.blockAt(p)).filter(Boolean);
       await bot.collectBlock.collect(targets);
       await equipPlayerHead();
+      await equipBestArmor();
       reply(`Finished mining \`${blockName}\`.`);
     } catch (e) {
       reply(`Mining stopped: ${e.message}`);
@@ -2085,14 +2309,18 @@ discord.on('messageCreate', async (message) => {
     const entity = bot.nearestEntity(
       (e) =>
         e.id !== bot.entity.id &&
+        (e.type === 'player' || e.type === 'mob' || e.type === 'hostile' || e.type === 'animal') &&
         ((e.name || '').toLowerCase() === targetName ||
           (e.username || '').toLowerCase() === targetName)
     );
     if (!entity) return reply(`No \`${targetName}\` found nearby.`);
+    if (bot.entity.position.distanceTo(entity.position) > 30) {
+      return reply(`\`${entity.username || entity.name}\` is over 30 blocks away — move closer first.`);
+    }
 
     stopMovementForTeleport();
     startCombat(entity, false);
-    return reply(`Engaging \`${entity.username || entity.name}\` in **${pvpMode}** mode.`);
+    return reply(`Engaging \`${entity.username || entity.name}\` in **${pvpMode}** mode (crits: **${combatAllowCrits ? 'on' : 'off'}**).`);
   }
 
   if (cmd === 'sort') {
@@ -2108,11 +2336,14 @@ discord.on('messageCreate', async (message) => {
   }
 
   if (cmd === 'wearhead') {
+    if (isEating) return reply('Bot is eating — try `!wearhead` again in a moment.');
     const ok = await equipPlayerHead();
-    return reply(ok ? 'Player head equipped.' : 'No `player_head` found in inventory.');
+    return reply(ok ? 'Player head equipped.' : 'No `player_head` found in inventory (or busy equipping).');
   }
-  
+
   if (cmd === 'weararmor') {
+    if (isFighting) return reply('Cannot swap armor mid-fight — wait until combat ends or send `!stop`.');
+    if (isEating) return reply('Bot is eating — try `!weararmor` again in a moment.');
     const equipped = await equipBestArmor();
     return reply(
       equipped.length
@@ -2171,6 +2402,11 @@ discord.on('messageCreate', async (message) => {
   if (cmd === 'raw') {
     const rawText = message.content.trim().replace(/^!raw\s*/i, '');
     if (!rawText) return reply('Usage: `!raw /list`');
+    if (isInCombat() && /^\/?(?:[a-z0-9_]+:)?home\b/i.test(rawText)) {
+      return reply(
+        `In combat (${getCombatRemainingSec().toFixed(1)}s left) — cannot run \`${rawText}\` right now. Use \`!home base\` to queue it safely.`
+      );
+    }
     bot.chat(rawText);
     return reply(`Sent \`${rawText}\`.`);
   }
