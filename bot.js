@@ -65,6 +65,11 @@ const cfg = {
   autoCrossbow: process.env.AUTO_CROSSBOW !== 'false',
   autoBow: process.env.AUTO_BOW !== 'false',
   autoPillar: process.env.AUTO_PILLAR !== 'false',
+  autoWater: process.env.AUTO_WATER !== 'false',
+  autoLava: process.env.AUTO_LAVA !== 'false',
+  autoMilk: process.env.AUTO_MILK !== 'false',
+  autoBlastDefense: process.env.AUTO_BLAST_DEFENSE !== 'false',
+  maxPillarHeight: Number(process.env.MAX_PILLAR_HEIGHT || 24),
   pvpMode: normalizePvpMode(process.env.PVP_MODE),
   pvpCrits: (process.env.PVP_CRITS || 'on').trim().toLowerCase() !== 'off',
 };
@@ -267,6 +272,7 @@ let combatStartY = 0;
 let combatLastPearlAt = 0;
 let combatLastHealPotAt = 0;
 let combatLastBuffPotAt = 0;
+let combatLastFireResAt = 0;
 let combatLastCrossbowAt = 0;
 let combatCrossbowCharging = false;
 let combatCrossbowStartAt = 0;
@@ -277,6 +283,23 @@ let combatBowFullDrawMs = 1020;
 let combatUsingUtility = false;
 let combatNotifiedNoFood = false;
 let combatBuffedThisFight = false;
+
+// Hazard & offensive lava counter state
+let combatWaterPlacedPos = null;
+let combatWaterPickUpAt = 0;
+let combatLastWaterAt = 0;
+let combatLavaPlacedPos = null;
+let combatLavaPickUpAt = 0;
+let combatLastLavaAt = 0;
+let combatLastWebBreakAt = 0;
+let combatLastBlastScanAt = 0;
+let combatCachedBlastThreat = null;
+let combatLastBlastBlockAt = 0;
+let combatSawExplosives = false;
+let combatBlastArmorChecked = false;
+let combatLastMilkAt = 0;
+let combatCleanseReset = false;
+let combatCleanseStartedAt = 0;
 
 // Pathing, anti-tree stuck recovery, and anti-pillar state
 let combatEquipBusy = false;
@@ -614,7 +637,7 @@ async function handleShowDialog(instance, packet) {
 
 // ---------------- Locator Bar Stealth: Player Head ----------------
 const KEEP_ITEMS_RE =
-  /(_head|_skull|carved_pumpkin|sword|pickaxe|axe|shovel|hoe|mace|trident|crossbow|bow|arrow|firework_rocket|ender_pearl|splash_potion|potion|helmet|chestplate|leggings|boots|shield|totem|cooked_|bread|apple|carrot|potato|steak|porkchop|mutton|chicken|salmon|cod|berries|golden_)/;
+  /(_head|_skull|carved_pumpkin|sword|pickaxe|axe|shovel|hoe|shears|mace|trident|crossbow|bow|arrow|firework_rocket|ender_pearl|splash_potion|potion|water_bucket|lava_bucket|milk_bucket|bucket|honey_bottle|obsidian|crying_obsidian|helmet|chestplate|leggings|boots|shield|totem|cooked_|bread|apple|carrot|potato|steak|porkchop|mutton|chicken|salmon|cod|berries|golden_)/;
 
 async function equipPlayerHead() {
   if (!bot) return false;
@@ -672,8 +695,8 @@ function parseItemEnchants(item) {
   return map;
 }
 
-function getPotionKind(item) {
-  if (!item || item.name !== 'splash_potion') return null;
+function getPotionInfo(item) {
+  if (!item || (item.name !== 'splash_potion' && item.name !== 'potion')) return null;
   let metaText = '';
   try {
     if (Array.isArray(item.components)) {
@@ -690,11 +713,17 @@ function getPotionKind(item) {
   if (/(harming|poison|weakness|slowness|oozing|infested|weaving|wind_charged)/.test(metaText)) {
     return null;
   }
-  if (/\b(?:minecraft:)?strong_healing\b|\b(?:minecraft:)?healing\b/.test(metaText)) return 'healing';
-  if (/\b(?:minecraft:)?(?:strong_|long_)?swiftness\b/.test(metaText)) return 'swiftness';
-  if (/\b(?:minecraft:)?(?:strong_|long_)?strength\b/.test(metaText)) return 'strength';
-  if (/\b(?:minecraft:)?(?:strong_|long_)?regeneration\b/.test(metaText)) return 'regeneration';
+  const isSplash = item.name === 'splash_potion';
+  if (/\b(?:minecraft:)?(?:long_)?fire_resistance\b/.test(metaText)) return { kind: 'fire_resistance', isSplash };
+  if (/\b(?:minecraft:)?strong_healing\b|\b(?:minecraft:)?healing\b/.test(metaText)) return { kind: 'healing', isSplash };
+  if (/\b(?:minecraft:)?(?:strong_|long_)?swiftness\b/.test(metaText)) return { kind: 'swiftness', isSplash };
+  if (/\b(?:minecraft:)?(?:strong_|long_)?strength\b/.test(metaText)) return { kind: 'strength', isSplash };
+  if (/\b(?:minecraft:)?(?:strong_|long_)?regeneration\b/.test(metaText)) return { kind: 'regeneration', isSplash };
   return null;
+}
+
+function getPotionKind(item) {
+  return getPotionInfo(item)?.kind || null;
 }
 
 function isCrossbowCharged(item) {
@@ -732,6 +761,41 @@ function getBotEffectLevel(effectName) {
   return active ? Number(active.amplifier ?? 0) + 1 : 0;
 }
 
+const DEBUFF_NAMES = [
+  'poison',
+  'wither',
+  'weakness',
+  'slowness',
+  'mining_fatigue',
+  'blindness',
+  'darkness',
+  'nausea',
+];
+
+function getActiveDebuffs() {
+  if (!bot?.entity?.effects) return [];
+  const active = [];
+  for (const name of DEBUFF_NAMES) {
+    if (hasBotEffect(name)) active.push(name);
+  }
+  return active;
+}
+
+function isDimensionDry() {
+  const dim = String(bot?.game?.dimension || '').toLowerCase();
+  return dim === 'the_nether' || dim === 'minecraft:the_nether';
+}
+
+function getBlockProps(block) {
+  if (!block) return {};
+  try {
+    if (typeof block.getProperties === 'function') return block.getProperties() || {};
+    return block._properties || {};
+  } catch {
+    return {};
+  }
+}
+
 // ---------------- Auto-Armor (keeps helmet slot reserved for player_head) ----------------
 const ARMOR_SLOTS = [
   { slotIndex: 6, dest: 'torso', suffix: '_chestplate' },
@@ -755,8 +819,17 @@ function getArmorScore(item, suffix) {
 
   const ench = parseItemEnchants(item);
   if (ench.protection) score += ench.protection * 18;
-  if (ench.blast_protection) score += ench.blast_protection * 6;
-  if (ench.fire_protection) score += ench.fire_protection * 4;
+  if (ench.blast_protection) {
+    const blastWeight = combatSawExplosives
+      ? suffix === '_leggings'
+        ? 22
+        : 16
+      : suffix === '_leggings'
+        ? 14
+        : 8;
+    score += ench.blast_protection * blastWeight;
+  }
+  if (ench.fire_protection) score += ench.fire_protection * 5;
   if (ench.projectile_protection) score += ench.projectile_protection * 5;
   if (ench.feather_falling) score += ench.feather_falling * 5;
   if (ench.thorns) score += ench.thorns * 3;
@@ -885,6 +958,21 @@ const GRAVITY_BLOCKS = new Set([
   'black_concrete_powder',
 ]);
 
+const LAVA_REPLACEABLE_BLOCKS = new Set([
+  'air',
+  'cave_air',
+  'void_air',
+  'short_grass',
+  'grass',
+  'tall_grass',
+  'fern',
+  'large_fern',
+  'dead_bush',
+  'snow',
+  'fire',
+  'soul_fire',
+]);
+
 function countItemInInvAndOffhand(name) {
   if (!bot) return 0;
   const items = bot.inventory.items();
@@ -901,14 +989,32 @@ function countItemInInvAndOffhand(name) {
   return total;
 }
 
-function countSplashPotions(kind) {
+function countPotions(kind) {
   if (!bot) return 0;
   return bot.inventory.items().filter((i) => getPotionKind(i) === kind).reduce((s, i) => s + i.count, 0);
 }
 
-function findSplashPotion(kind) {
+function findPotion(kind, preferSplash = true) {
   if (!bot) return null;
-  return bot.inventory.items().find((i) => getPotionKind(i) === kind) || null;
+  const matches = bot.inventory.items().filter((i) => {
+    const info = getPotionInfo(i);
+    return info && info.kind === kind;
+  });
+  if (!matches.length) return null;
+  if (preferSplash) {
+    return matches.find((i) => i.name === 'splash_potion') || matches[0];
+  }
+  return matches.find((i) => i.name === 'potion') || matches[0];
+}
+
+function findBlastShieldBlockItem() {
+  if (!bot) return null;
+  const items = bot.inventory.items();
+  return (
+    items.find((i) => i.name === 'obsidian' && i.count > 0) ||
+    items.find((i) => i.name === 'crying_obsidian' && i.count > 0) ||
+    findScaffoldBlockItem()
+  );
 }
 
 function findScaffoldBlockItem() {
@@ -976,6 +1082,95 @@ function isSolidObstacle(block) {
   return block.boundingBox === 'block';
 }
 
+function isFireBlock(block) {
+  return Boolean(block && (block.name === 'fire' || block.name === 'soul_fire'));
+}
+
+function isLavaBlock(block) {
+  return Boolean(block && (block.name === 'lava' || block.name === 'flowing_lava'));
+}
+
+function isWaterBlock(block) {
+  return Boolean(block && (block.name === 'water' || block.name === 'flowing_water'));
+}
+
+function isNearPlacedLava(pos) {
+  if (!combatLavaPlacedPos || !pos) return false;
+  const dx = pos.x - (combatLavaPlacedPos.x + 0.5);
+  const dz = pos.z - (combatLavaPlacedPos.z + 0.5);
+  const dy = Math.abs(pos.y - combatLavaPlacedPos.y);
+  return Math.hypot(dx, dz) <= 1.35 && dy <= 1.25;
+}
+
+function getFeetHazards(botPos) {
+  if (!bot) return { footBlock: null, torsoBlock: null, inCobweb: false, inLava: false, inFire: false, isBurning: false };
+  const feet = botPos.floored();
+  const footBlock = bot.blockAt(feet);
+  const torsoBlock = bot.blockAt(feet.offset(0, 1, 0));
+  const inCobweb = footBlock?.name === 'cobweb' || torsoBlock?.name === 'cobweb';
+  const inLava = Boolean(bot.entity?.isInLava) || isLavaBlock(footBlock) || isLavaBlock(torsoBlock);
+  const inFire = isFireBlock(footBlock) || isFireBlock(torsoBlock);
+  const metaBurning =
+    typeof bot.entity?.metadata?.[0] === 'number' && (bot.entity.metadata[0] & 0x01) !== 0;
+  const isBurning = Boolean(metaBurning || inFire || inLava);
+  return { footBlock, torsoBlock, inCobweb, inLava, inFire, isBurning };
+}
+
+function isTargetBurningOrInFluid(target) {
+  if (!bot || !target) return true;
+  const metaBurning =
+    typeof target.metadata?.[0] === 'number' && (target.metadata[0] & 0x01) !== 0;
+  if (metaBurning) return true;
+  const feet = target.position.floored();
+  const footBlk = bot.blockAt(feet);
+  const torsoBlk = bot.blockAt(feet.offset(0, 1, 0));
+  return isLavaBlock(footBlk) || isLavaBlock(torsoBlk) || isWaterBlock(footBlk) || isWaterBlock(torsoBlk);
+}
+
+function findBlastThreat(botPos) {
+  if (!bot) return null;
+  let closest = null;
+
+  for (const entity of Object.values(bot.entities)) {
+    if (!entity || entity.name !== 'end_crystal') continue;
+    const dist = botPos.distanceTo(entity.position);
+    if (dist <= 6.2 && (!closest || dist < closest.dist)) {
+      closest = { type: 'crystal', pos: entity.position.clone(), dist };
+    }
+  }
+
+  const now = Date.now();
+  if (!isDimensionDry() && now - combatLastBlastScanAt >= 250) {
+    combatLastBlastScanAt = now;
+    combatCachedBlastThreat = null;
+    const anchorId = bot.registry?.blocksByName?.respawn_anchor?.id;
+    if (anchorId) {
+      const positions = bot.findBlocks({ matching: anchorId, maxDistance: 6, count: 4 });
+      for (const pos of positions) {
+        const blk = bot.blockAt(pos);
+        if (!blk) continue;
+        const props = getBlockProps(blk);
+        const charges = Number(props.charges ?? 0);
+        if (charges >= 1) {
+          const center = pos.offset(0.5, 0.5, 0.5);
+          const dist = botPos.distanceTo(center);
+          if (!combatCachedBlastThreat || dist < combatCachedBlastThreat.dist) {
+            combatCachedBlastThreat = { type: 'anchor', pos: center, dist, charges };
+          }
+        }
+      }
+    }
+  }
+
+  if (combatCachedBlastThreat && combatCachedBlastThreat.dist <= 6.2) {
+    if (!closest || combatCachedBlastThreat.dist < closest.dist) {
+      closest = combatCachedBlastThreat;
+    }
+  }
+
+  return closest;
+}
+
 function configureMovementsForCombat(movements, safeOnSkyBase) {
   if (!movements || !bot) return;
   const byName = bot.registry.blocksByName;
@@ -1039,10 +1234,47 @@ async function eatBestItem(preferGapple = false, saveGodApple = false) {
   }
 }
 
+async function drinkUtilityItem(item, label) {
+  if (!bot || !item || isEating || combatEquipBusy || combatUsingUtility || !bot.entity) return false;
+  const mySession = combatSessionId;
+  const prevSlot = bot.quickBarSlot;
+  isEating = true;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(item, 'hand');
+    if (!bot?.entity || (isFighting && mySession !== combatSessionId)) return false;
+    await bot.consume();
+    console.log(`[COMBAT] Drank ${label}.`);
+    if (label === 'milk_bucket') {
+      combatBuffedThisFight = false;
+      combatLastBuffPotAt = Date.now() + 300;
+    }
+    combatNextAttackAt = Math.max(combatNextAttackAt, Date.now() + Math.floor(rand(110, 180)));
+    return true;
+  } catch (err) {
+    console.log(`[COMBAT] Drinking ${label} interrupted:`, err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+    isEating = false;
+    if (bot) {
+      try { bot.setQuickBarSlot(prevSlot); } catch {}
+    }
+  }
+}
+
 async function checkAutoEat() {
   if (!bot || !authDone || isEating || combatEquipBusy || combatUsingUtility || !bot.entity || bot.isSleeping) return;
   if (isFighting) {
-    // technoblade handles heals/food via tactical kite inside runCombatTick
     if (pvpMode === 'technoblade') return;
     if (bot.health <= 12 && Date.now() - combatLastHealAttempt > 4500) {
       combatLastHealAttempt = Date.now();
@@ -1088,9 +1320,7 @@ function smoothLookToward(targetPos, maxStepDeg, gainOverride = null) {
   const dy = targetPos.y - eye.y;
   const dz = targetPos.z - eye.z;
   const horiz = Math.hypot(dx, dz);
-  const desiredYaw = Math.atan2(-dx, -dz);
-  const desiredPitch = Math.atan2(dy, horiz);
-  return smoothLookAngles(desiredYaw, desiredPitch, maxStepDeg, gainOverride);
+  return smoothLookAngles(Math.atan2(-dx, -dz), Math.atan2(dy, horiz), maxStepDeg, gainOverride);
 }
 
 async function smoothAimAtAngles(desiredYaw, desiredPitch, mySession, maxWaitMs = 450, toleranceDeg = 9) {
@@ -1115,7 +1345,341 @@ async function smoothAimAtPoint(targetPos, mySession, maxWaitMs = 420, tolerance
   return smoothAimAtAngles(Math.atan2(-dx, -dz), Math.atan2(dy, horiz), mySession, maxWaitMs, toleranceDeg);
 }
 
-// ---------------- Pro Combat Utilities (Smooth Potions, Pearls, Crossbow, Pillar/Tree Counters) ----------------
+// ---------------- Pro Combat Utilities (Water, Offensive Lava, Blast Shield, Cobweb, Potions, Pearls, Bow, Pillar/Tree) ----------------
+async function placeWaterAtFeet(reason, holdMs = 1000) {
+  if (!bot?.entity || isDimensionDry() || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const waterBucket = bot.inventory.items().find((i) => i.name === 'water_bucket');
+  if (!waterBucket) return false;
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  combatLastWaterAt = Date.now();
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(waterBucket, 'hand');
+    const aimed = await smoothAimAtAngles(bot.entity.yaw, -1.48, mySession, 420, 12);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    const placedPos = bot.entity.position.floored().clone();
+    bot.activateItem();
+    combatWaterPlacedPos = placedPos;
+    combatWaterPickUpAt = Date.now() + holdMs;
+    await sleep(110);
+    console.log(`[COMBAT] Placed water at feet (${reason}).`);
+    return true;
+  } catch (err) {
+    console.log(`[COMBAT] Water bucket failed (${reason}):`, err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function pickupPlacedWater() {
+  if (!bot?.entity || !combatWaterPlacedPos || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const waterPos = combatWaterPlacedPos;
+  const dist = bot.entity.position.distanceTo(waterPos.offset(0.5, 0.5, 0.5));
+  if (dist > 4.6) {
+    combatWaterPlacedPos = null;
+    return false;
+  }
+
+  const blk = bot.blockAt(waterPos);
+  const props = getBlockProps(blk);
+  if (!blk || blk.name !== 'water' || (props.level !== undefined && Number(props.level) !== 0)) {
+    combatWaterPlacedPos = null;
+    return false;
+  }
+
+  const emptyBucket = bot.inventory.items().find((i) => i.name === 'bucket');
+  if (!emptyBucket) {
+    combatWaterPlacedPos = null;
+    return false;
+  }
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(emptyBucket, 'hand');
+    const aimed = await smoothAimAtPoint(waterPos.offset(0.5, 0.5, 0.5), mySession, 400, 12);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    bot.activateItem();
+    combatWaterPlacedPos = null;
+    await sleep(85);
+    console.log('[COMBAT] Picked up water bucket after clearing hazard.');
+    return true;
+  } catch {
+    combatWaterPlacedPos = null;
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function placeLavaAtTarget(target) {
+  if (!bot?.entity || !target?.isValid || target.type !== 'player') return false;
+  if (combatEquipBusy || combatUsingUtility || isEating) return false;
+  const lavaBucket = bot.inventory.items().find((i) => i.name === 'lava_bucket');
+  if (!lavaBucket) return false;
+
+  const targetFeet = target.position.floored();
+  const feetBlk = bot.blockAt(targetFeet);
+  const groundPos = targetFeet.offset(0, -1, 0);
+  const groundBlk = bot.blockAt(groundPos);
+  if (!feetBlk || !LAVA_REPLACEABLE_BLOCKS.has(feetBlk.name)) return false;
+  if (!groundBlk || groundBlk.boundingBox !== 'block') return false;
+
+  const activeBot = bot;
+  const mySession = combatSessionId;
+  const hasFireRes = hasBotEffect('fire_resistance');
+  const aimTop = groundPos.offset(0.5, 1.0, 0.5);
+  const eyePos = activeBot.entity.position.offset(0, 1.62, 0);
+
+  if (eyePos.distanceTo(aimTop) > 4.35) return false;
+  if (!hasFireRes && activeBot.entity.position.distanceTo(targetFeet.offset(0.5, 0, 0.5)) < 2.15) return false;
+  if (!hasLineOfSight(eyePos, targetFeet.offset(0.5, 0.15, 0.5))) return false;
+
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  combatLastLavaAt = Date.now();
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { activeBot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+
+  let onBlockUpdate = null;
+  let confirmTimer = null;
+  try {
+    await activeBot.equip(lavaBucket, 'hand');
+    const aimed = await smoothAimAtPoint(aimTop, mySession, 420, 10);
+    if (!aimed || bot !== activeBot || !activeBot.entity || !target.isValid || mySession !== combatSessionId) {
+      return false;
+    }
+
+    // Abort if target ran away or bot got pushed right onto the lava spot while aiming
+    const feetCenter = targetFeet.offset(0.5, 0, 0.5);
+    if (target.position.distanceTo(feetCenter) > 1.65) return false;
+    if (!hasBotEffect('fire_resistance') && activeBot.entity.position.distanceTo(feetCenter) < 2.0) return false;
+    const nowFeetBlk = activeBot.blockAt(targetFeet);
+    if (!nowFeetBlk || !LAVA_REPLACEABLE_BLOCKS.has(nowFeetBlk.name)) return false;
+
+    const confirmed = new Promise((resolve) => {
+      onBlockUpdate = (_, newBlock) => {
+        if (newBlock?.position?.equals(targetFeet) && isLavaBlock(newBlock)) {
+          resolve(true);
+        }
+      };
+      activeBot.on('blockUpdate', onBlockUpdate);
+      confirmTimer = setTimeout(() => resolve(false), 380);
+    });
+
+    activeBot.activateItem();
+    const placedOk = (await confirmed) || isLavaBlock(activeBot.blockAt(targetFeet));
+    if (placedOk) {
+      const holdMs = isDimensionDry() ? Math.floor(rand(750, 1050)) : Math.floor(rand(1150, 1550));
+      combatLavaPlacedPos = targetFeet.clone();
+      combatLavaPickUpAt = Date.now() + holdMs;
+      console.log(`[COMBAT] Placed lava under ${target.username} (pickup in ${holdMs}ms).`);
+      return true;
+    }
+    return false;
+  } catch (err) {
+    console.log('[COMBAT] Lava bucket failed:', err.message);
+    return false;
+  } finally {
+    if (confirmTimer) clearTimeout(confirmTimer);
+    if (onBlockUpdate) activeBot.removeListener('blockUpdate', onBlockUpdate);
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function pickupPlacedLava() {
+  if (!bot?.entity || !combatLavaPlacedPos || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const lavaPos = combatLavaPlacedPos;
+  const dist = bot.entity.position.distanceTo(lavaPos.offset(0.5, 0.5, 0.5));
+  if (Date.now() > combatLavaPickUpAt + 4500 || dist > 5.5) {
+    combatLavaPlacedPos = null;
+    return false;
+  }
+  if (dist > 4.5) return false;
+
+  const blk = bot.blockAt(lavaPos);
+  const props = getBlockProps(blk);
+  if (!blk || blk.name !== 'lava' || (props.level !== undefined && Number(props.level) !== 0)) {
+    combatLavaPlacedPos = null;
+    return false;
+  }
+
+  const emptyBucket = bot.inventory.items().find((i) => i.name === 'bucket');
+  if (!emptyBucket) {
+    combatLavaPlacedPos = null;
+    return false;
+  }
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(emptyBucket, 'hand');
+    const aimed = await smoothAimAtPoint(lavaPos.offset(0.5, 0.5, 0.5), mySession, 400, 12);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    bot.activateItem();
+    combatLavaPlacedPos = null;
+    await sleep(90);
+    console.log('[COMBAT] Picked up lava bucket.');
+    return true;
+  } catch {
+    combatLavaPlacedPos = null;
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function clearCobwebAtFeet(webBlock) {
+  if (!bot?.entity || !webBlock || combatEquipBusy || combatUsingUtility || isEating) return false;
+  if (!bot.canDigBlock(webBlock)) return false;
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  combatLastWebBreakAt = Date.now();
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    const shears = bot.inventory.items().find((i) => i.name === 'shears');
+    const sword = getBestWeapon(SWORD_TIERS);
+    const toolItem = shears || sword;
+    if (toolItem && bot.heldItem?.name !== toolItem.name) {
+      await bot.equip(toolItem, 'hand');
+    }
+    const aimed = await smoothAimAtPoint(webBlock.position.offset(0.5, 0.5, 0.5), mySession, 400, 14);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    await bot.dig(webBlock, 'ignore');
+    console.log(`[COMBAT] Cut cobweb at (${webBlock.position.x}, ${webBlock.position.y}, ${webBlock.position.z}).`);
+    return true;
+  } catch (err) {
+    console.log('[COMBAT] Cobweb clear skipped:', err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function placeShieldBlockBetween(threatPos) {
+  if (!bot?.entity || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const blockItem = findBlastShieldBlockItem();
+  if (!blockItem) return false;
+
+  const feet = bot.entity.position.floored();
+  const eyePos = bot.entity.position.offset(0, 1.62, 0);
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
+  const candidates = [];
+  for (const [dx, dz] of dirs) {
+    const spot = feet.offset(dx, 0, dz);
+    const cur = bot.blockAt(spot);
+    if (!cur || (cur.name !== 'air' && cur.name !== 'cave_air' && cur.name !== 'short_grass' && !isFireBlock(cur))) {
+      continue;
+    }
+    const distToThreat = spot.offset(0.5, 0.5, 0.5).distanceTo(threatPos);
+    candidates.push({ spot, distToThreat });
+  }
+  candidates.sort((a, b) => a.distToThreat - b.distToThreat);
+  const picked = candidates[0];
+  if (!picked) return false;
+
+  const supportOffsets = [
+    [0, -1, 0],
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ];
+  let support = null;
+  let faceVec = null;
+  for (const [ox, oy, oz] of supportOffsets) {
+    const sPos = picked.spot.offset(ox, oy, oz);
+    if (sPos.equals(feet) || sPos.equals(feet.offset(0, 1, 0))) continue;
+    const sBlk = bot.blockAt(sPos);
+    if (sBlk && sBlk.boundingBox === 'block') {
+      const center = sPos.offset(0.5, 0.5, 0.5);
+      if (eyePos.distanceTo(center) <= 4.3) {
+        support = sBlk;
+        faceVec = picked.spot.minus(sPos);
+        break;
+      }
+    }
+  }
+  if (!support || !faceVec) return false;
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  combatLastBlastBlockAt = Date.now();
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(blockItem, 'hand');
+    const faceTarget = support.position.offset(0.5 + faceVec.x * 0.5, 0.5 + faceVec.y * 0.5, 0.5 + faceVec.z * 0.5);
+    const aimed = await smoothAimAtPoint(faceTarget, mySession, 400, 15);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    await bot.placeBlock(support, faceVec);
+    console.log(`[COMBAT] Placed blast cover (${blockItem.name}) between feet and explosive.`);
+    return true;
+  } catch (err) {
+    console.log('[COMBAT] Blast cover place failed:', err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
 async function throwSplashPotionAtFeet(potionItem, label) {
   if (!bot?.entity || !potionItem || combatEquipBusy || combatUsingUtility || isEating) return false;
   const mySession = combatSessionId;
@@ -1145,6 +1709,14 @@ async function throwSplashPotionAtFeet(potionItem, label) {
   }
 }
 
+async function usePotionItem(potionItem, label) {
+  if (!potionItem) return false;
+  if (potionItem.name === 'splash_potion') {
+    return throwSplashPotionAtFeet(potionItem, label);
+  }
+  return drinkUtilityItem(potionItem, `${label} potion`);
+}
+
 async function throwEnderPearlToward(destPos) {
   if (!bot?.entity || combatEquipBusy || combatUsingUtility || isEating) return false;
   const pearl = bot.inventory.items().find((i) => i.name === 'ender_pearl');
@@ -1167,7 +1739,6 @@ async function throwEnderPearlToward(destPos) {
     const horiz = Math.hypot(dx, dz);
     if (horiz < 1.5 && dy < 3.5) return false;
 
-    // Ballistic arc for pearl (v≈1.5, g≈0.03) — works horizontally and upward onto pillars
     const totalDist = Math.hypot(horiz, Math.max(0, dy));
     const tTicks = totalDist / 1.48;
     const pitch = Math.max(-0.25, Math.min(1.42, Math.atan2(dy + 0.5 * 0.03 * tTicks * tTicks, Math.max(0.4, horiz))));
@@ -1294,7 +1865,6 @@ async function pillarUpOneBlock() {
   const blockBelow = bot.blockAt(blockBelowPos);
   if (!blockBelow || blockBelow.boundingBox !== 'block') return false;
 
-  // Clear overhead leaf/soft block if it would block the jump
   const headBlock = bot.blockAt(startPos.floored().offset(0, 2, 0));
   if (headBlock && headBlock.boundingBox === 'block') {
     if (isClearableObstacle(headBlock) && bot.canDigBlock(headBlock)) {
@@ -1322,7 +1892,6 @@ async function pillarUpOneBlock() {
     const startY = bot.entity.position.y;
     setMoveControls(false, false, false, false, true, false);
 
-    // Wait until airborne high enough to place the block cleanly beneath feet
     let placed = false;
     const jumpDeadline = Date.now() + 420;
     while (Date.now() < jumpDeadline) {
@@ -1372,7 +1941,6 @@ function findPillarBlockToBreak(target, botPos, eyePos) {
   const ty = Math.floor(target.position.y);
   const tz = Math.floor(target.position.z);
 
-  // 1. Directly underneath target's feet (drops them immediately if reachable)
   const underFeet = bot.blockAt(target.position.floored().offset(0, -1, 0));
   if (
     underFeet &&
@@ -1386,7 +1954,6 @@ function findPillarBlockToBreak(target, botPos, eyePos) {
     }
   }
 
-  // 2. Gravity block lower in the pillar (sand/gravel/concrete powder actually collapses)
   for (let y = Math.floor(botPos.y); y < ty && y <= Math.floor(botPos.y) + 3; y++) {
     const probePos = botPos.floored();
     const b = bot.blockAt(probePos.offset(tx - probePos.x, y - probePos.y, tz - probePos.z));
@@ -1421,7 +1988,6 @@ function findObstacleAhead(botPos, targetPos) {
     }
 
     if (isSolidObstacle(chest)) {
-      // Blocked at chest level (tree trunk, wall, low canopy) — cannot jump straight over
       return { type: 'solid', block: chest };
     }
     if (isSolidObstacle(foot) && isSolidObstacle(headUp)) {
@@ -1438,7 +2004,6 @@ function chooseClearDetourSide(botPos, targetPos) {
   const h = Math.hypot(dx, dz) || 1;
   const ux = dx / h;
   const uz = dz / h;
-  // Perpendicular left/right vectors
   const lx = uz;
   const lz = -ux;
   const rx = -uz;
@@ -1517,13 +2082,12 @@ const HAZARD_BLOCKS = new Set([
   'wither_rose',
 ]);
 
-// Calibrated human-like turn caps, legit reach (< 3.0), natural jitter, and realistic totem delays
 function getPvpProfile() {
   if (pvpMode === 'technoblade') {
     return {
-      maxTurnDeg: 13.5, // fast human flick (~270 deg/s max), not robotic 440 deg/s snap
+      maxTurnDeg: 13.5,
       turnGain: 0.42,
-      maxReach: 2.9, // strictly under vanilla 3.00 reach
+      maxReach: 2.9,
       angleGateDeg: 22,
       maxChaseDist: 60,
       offhandCheckMs: Math.floor(rand(190, 290)),
@@ -1543,6 +2107,7 @@ function getPvpProfile() {
       shieldChance: 0.58,
       shieldMinCdMs: 260,
       shieldDropCdMs: 125,
+      lavaCooldownMs: 6500,
       leadTicks: 1.5,
     };
   }
@@ -1570,6 +2135,7 @@ function getPvpProfile() {
       shieldChance: 0.3,
       shieldMinCdMs: 340,
       shieldDropCdMs: 165,
+      lavaCooldownMs: 9000,
       leadTicks: 1.0,
     };
   }
@@ -1596,6 +2162,7 @@ function getPvpProfile() {
     shieldChance: 0.25,
     shieldMinCdMs: 360,
     shieldDropCdMs: 180,
+    lavaCooldownMs: 14000,
     leadTicks: 0.5,
   };
 }
@@ -1644,11 +2211,14 @@ function getBestWeapon(tiers) {
   return best;
 }
 
-function isTargetBlockingWithShield(entity) {
+function isTargetUsingItem(entity) {
   if (!entity || entity.type !== 'player') return false;
   const handFlags = entity.metadata?.[8];
-  const isUsingItem = typeof handFlags === 'number' && (handFlags & 0x01) !== 0;
-  if (!isUsingItem) return false;
+  return typeof handFlags === 'number' && (handFlags & 0x01) !== 0;
+}
+
+function isTargetBlockingWithShield(entity) {
+  if (!isTargetUsingItem(entity)) return false;
   const mainItem = entity.equipment?.[0]?.name || entity.heldItem?.name || '';
   const offItem = entity.equipment?.[1]?.name || '';
   return mainItem === 'shield' || offItem === 'shield';
@@ -1742,7 +2312,7 @@ async function maintainCombatOffhand(profile, forceNow = false) {
   const shouldTotem =
     cfg.autoTotem &&
     Boolean(totem || offhand?.name === 'totem_of_undying') &&
-    (isTechno || (combatTarget && combatTarget.type === 'player') || bot.health <= 16);
+    (isTechno || combatSawExplosives || (combatTarget && combatTarget.type === 'player') || bot.health <= 16);
 
   if (shouldTotem && offhand?.name === 'totem_of_undying') return;
   if (!shouldTotem && (!shield || offhand?.name === 'shield' || offhand?.name === 'totem_of_undying')) return;
@@ -1894,6 +2464,22 @@ function resetCombatFlags() {
   combatBowStartAt = 0;
   combatNotifiedNoFood = false;
   combatBuffedThisFight = false;
+  combatLastFireResAt = 0;
+  combatWaterPlacedPos = null;
+  combatWaterPickUpAt = 0;
+  combatLastWaterAt = 0;
+  combatLavaPlacedPos = null;
+  combatLavaPickUpAt = 0;
+  combatLastLavaAt = 0;
+  combatLastWebBreakAt = 0;
+  combatLastBlastScanAt = 0;
+  combatCachedBlastThreat = null;
+  combatLastBlastBlockAt = 0;
+  combatSawExplosives = false;
+  combatBlastArmorChecked = false;
+  combatLastMilkAt = 0;
+  combatCleanseReset = false;
+  combatCleanseStartedAt = 0;
   if (combatTotemTimer) {
     clearTimeout(combatTotemTimer);
     combatTotemTimer = null;
@@ -1928,7 +2514,7 @@ function startCombat(target, retreatFirst = false) {
   combatStrafeSwitchAt = Date.now() + Math.floor(rand(profile.strafeMinMs, profile.strafeMaxMs));
   combatNextAttackAt = Date.now() + Math.floor(rand(140, 260));
   console.log(
-    `[COMBAT] Engaging ${target.username || target.name} (mode=${pvpMode}, crits=${combatAllowCrits}, totems=${combatTotemCount}, blocks=${countScaffoldBlocks()}, retreat=${combatRetreating})`
+    `[COMBAT] Engaging ${target.username || target.name} (mode=${pvpMode}, crits=${combatAllowCrits}, totems=${combatTotemCount}, lava=${countItemInInvAndOffhand('lava_bucket')}, blocks=${countScaffoldBlocks()}, retreat=${combatRetreating})`
   );
   return true;
 }
@@ -2028,6 +2614,10 @@ function runCombatTick() {
   const hasFood = hasAnyEdibleFood();
   const outOfFood = bot.food <= 6;
   const onSkyBase = isNearHome(cfg.skyHome, 25);
+  const allowTerrainMod = !onSkyBase && !manualDigOff;
+  const hasWaterBucket = Boolean(bot.inventory.items().find((i) => i.name === 'water_bucket'));
+  const hasLavaBucket = Boolean(bot.inventory.items().find((i) => i.name === 'lava_bucket'));
+  const hasFireRes = hasBotEffect('fire_resistance');
 
   if (outOfFood && !hasFood && !hasGapple && !combatNotifiedNoFood) {
     combatNotifiedNoFood = true;
@@ -2037,15 +2627,17 @@ function runCombatTick() {
   maintainCombatOffhand(profile).catch(() => {});
 
   // Replace broken armor mid-fight if spares exist (never touches helmet slot 5)
-  if (isTechno && !isEating && now - combatLastArmorCheck > 900) {
+  if ((isTechno || combatSawExplosives) && !isEating && now - combatLastArmorCheck > 900) {
     combatLastArmorCheck = now;
     const missingArmor = ARMOR_SLOTS.some(({ slotIndex }) => !bot.inventory.slots[slotIndex]);
     if (missingArmor) {
       equipBestArmor({ allowInCombat: true, emptyOnly: true }).catch(() => {});
+    } else if (combatSawExplosives && !combatBlastArmorChecked) {
+      combatBlastArmorChecked = true;
+      equipBestArmor({ allowInCombat: true, emptyOnly: false }).catch(() => {});
     }
   }
 
-  // Update subtle aim drift
   if (now >= combatAimDrift.nextAt) {
     combatAimDrift = {
       x: rand(-profile.aimDriftX, profile.aimDriftX),
@@ -2055,9 +2647,156 @@ function runCombatTick() {
     };
   }
 
+  // ---- PRIORITY 1: LAVA & FIRE DEFENSE ----
+  const hazards = getFeetHazards(botPos);
+  if ((hazards.inLava || hazards.isBurning) && !hasFireRes && !isEating && !combatEquipBusy) {
+    if (cfg.autoPotions && now - combatLastFireResAt > 3000) {
+      const firePot = findPotion('fire_resistance', true);
+      if (firePot) {
+        combatLastFireResAt = now;
+        stopLivePathFollow();
+        usePotionItem(firePot, 'fire_resistance').catch(() => {});
+        return;
+      }
+    }
+    if (cfg.autoWater && !isDimensionDry() && hasWaterBucket && now - combatLastWaterAt > 1800) {
+      stopLivePathFollow();
+      placeWaterAtFeet(hazards.inLava ? 'lava' : 'fire', hazards.inLava ? 1300 : 800).catch(() => {});
+      return;
+    }
+    if (hazards.inLava) {
+      stopLivePathFollow();
+      if (
+        cfg.autoPearls &&
+        allowTerrainMod &&
+        bot.health <= 14 &&
+        now - combatLastPearlAt > 4500 &&
+        countItemInInvAndOffhand('ender_pearl') >= 1
+      ) {
+        const dx = target.position.x - botPos.x;
+        const dz = target.position.z - botPos.z;
+        const mag = Math.hypot(dx, dz) || 1;
+        const outSpot = botPos.offset((dx / mag) * 10, 2, (dz / mag) * 10);
+        throwEnderPearlToward(outSpot).catch(() => {});
+        return;
+      }
+      smoothLookToward(target.position, profile.maxTurnDeg, profile.turnGain);
+      setMoveControls(true, false, false, false, true, false);
+      return;
+    }
+  }
+
+  // ---- PRIORITY 2: END CRYSTAL & CHARGED RESPAWN ANCHOR DEFENSE ----
+  const blastThreat = cfg.autoBlastDefense ? findBlastThreat(botPos) : null;
+  if (blastThreat) {
+    if (!combatSawExplosives) {
+      combatSawExplosives = true;
+      combatBlastArmorChecked = false;
+      combatLastOffhandCheck = 0;
+      console.log(`[COMBAT] Explosive threat spotted: ${blastThreat.type} (${blastThreat.dist.toFixed(1)} blocks).`);
+    }
+    if (
+      blastThreat.type === 'crystal' &&
+      blastThreat.dist <= 5.2 &&
+      cfg.autoWater &&
+      !isDimensionDry() &&
+      hasWaterBucket &&
+      !isEating &&
+      now - combatLastWaterAt > 2000
+    ) {
+      stopLivePathFollow();
+      placeWaterAtFeet('crystal_blast', 2000).catch(() => {});
+      return;
+    }
+    if (
+      !manualDigOff &&
+      !isEating &&
+      blastThreat.dist <= 4.6 &&
+      now - combatLastBlastBlockAt > 1250 &&
+      findBlastShieldBlockItem()
+    ) {
+      stopLivePathFollow();
+      placeShieldBlockBetween(blastThreat.pos).catch(() => {});
+      return;
+    }
+    if (blastThreat.dist <= 4.4 && !combatRetreating && !isEating) {
+      stopLivePathFollow();
+      let awayDx = botPos.x - blastThreat.pos.x;
+      let awayDz = botPos.z - blastThreat.pos.z;
+      if (Math.hypot(awayDx, awayDz) < 0.05) {
+        awayDx = -Math.sin(bot.entity.yaw);
+        awayDz = -Math.cos(bot.entity.yaw);
+      }
+      if (
+        cfg.autoPearls &&
+        allowTerrainMod &&
+        bot.health <= 10 &&
+        blastThreat.dist <= 3.3 &&
+        now - combatLastPearlAt > 5000 &&
+        countItemInInvAndOffhand('ender_pearl') >= 1
+      ) {
+        const mag = Math.hypot(awayDx, awayDz) || 1;
+        throwEnderPearlToward(botPos.offset((awayDx / mag) * 14, 0, (awayDz / mag) * 14)).catch(() => {});
+        return;
+      }
+      const hasShieldOffhand = bot.inventory.slots[45]?.name === 'shield';
+      if (hasShieldOffhand) {
+        smoothLookToward(blastThreat.pos, profile.maxTurnDeg + 2, profile.turnGain);
+        setMoveControls(false, !onSkyBase, false, false, false, false);
+        if (!combatBlocking) {
+          try {
+            bot.activateItem(true);
+            combatBlocking = true;
+            combatBlockStartedAt = now;
+          } catch {}
+        }
+      } else {
+        smoothLookToward(botPos.offset(awayDx * 3, 1.4, awayDz * 3), profile.maxTurnDeg + 2, profile.turnGain);
+        const safeFwd = hasFloorBelow(botPos.offset(-Math.sin(bot.entity.yaw) * 1.4, 0, -Math.cos(bot.entity.yaw) * 1.4));
+        setMoveControls(safeFwd, false, false, false, safeFwd && bot.entity.onGround && !onSkyBase, safeFwd && !outOfFood);
+      }
+      return;
+    }
+  }
+
+  // ---- PRIORITY 3: COBWEB ESCAPE (even at melee distance & on sky base) ----
+  if (hazards.inCobweb && !isEating && !combatEquipBusy) {
+    stopLivePathFollow();
+    if (cfg.autoWater && !isDimensionDry() && hasWaterBucket && now - combatLastWaterAt > 1500) {
+      placeWaterAtFeet('cobweb', 800).catch(() => {});
+      return;
+    }
+    const webBlock = hazards.footBlock?.name === 'cobweb' ? hazards.footBlock : hazards.torsoBlock;
+    if (webBlock && now - combatLastWebBreakAt > 450) {
+      clearCobwebAtFeet(webBlock).catch(() => {});
+      return;
+    }
+  }
+
+  // ---- PRIORITY 4: PICK UP PLACED WATER & LAVA BUCKETS ----
+  if (
+    combatWaterPlacedPos &&
+    now >= combatWaterPickUpAt &&
+    !hazards.inLava &&
+    !hazards.isBurning &&
+    !hazards.inCobweb &&
+    !blastThreat &&
+    !isEating
+  ) {
+    pickupPlacedWater().catch(() => {});
+    return;
+  }
+
+  if (combatLavaPlacedPos && now >= combatLavaPickUpAt && !isEating && !combatEquipBusy) {
+    stopLivePathFollow();
+    pickupPlacedLava().catch(() => {});
+    return;
+  }
+
   // ---- MANUAL RETREAT MODE (only when user explicitly runs !retreat — still never runs /home) ----
   if (combatRetreating) {
     combatHealReset = false;
+    combatCleanseReset = false;
     stopLivePathFollow();
     if (combatBlocking && now - combatBlockStartedAt > 1200) {
       try { bot.deactivateItem(); } catch {}
@@ -2088,27 +2827,85 @@ function runCombatTick() {
     return;
   }
 
-  // ---- INSTANT SPLASH POTIONS (smooth aim down, then splash) ----
+  // ---- PRIORITY 5: DEBUFF CLEANSING ----
+  if (cfg.autoMilk && !isEating && !combatEquipBusy) {
+    const activeDebuffs = getActiveDebuffs();
+    if (activeDebuffs.length > 0 && now - combatLastMilkAt > 3500) {
+      const honey = bot.inventory.items().find((i) => i.name === 'honey_bottle');
+      const milk = bot.inventory.items().find((i) => i.name === 'milk_bucket');
+      const hasPoisonOnly = activeDebuffs.length === 1 && activeDebuffs[0] === 'poison';
+      const hasPositiveBuff =
+        hasBotEffect('strength') || hasBotEffect('speed') || hasBotEffect('fire_resistance') || hasBotEffect('regeneration');
+      const milkSafe = !(hasFireRes && (hazards.inLava || hazards.isBurning));
+      const severeDebuff = activeDebuffs.some((d) => d === 'wither' || d === 'poison' || d === 'weakness' || d === 'slowness' || d === 'mining_fatigue' || d === 'blindness' || d === 'darkness');
+
+      if (honey && (hasPoisonOnly || (activeDebuffs.includes('poison') && hasPositiveBuff))) {
+        if (!combatCleanseReset) {
+          combatCleanseReset = true;
+          combatCleanseStartedAt = now;
+        }
+        if (centerDist >= 3.8 || bot.health <= 10 || now - combatCleanseStartedAt >= 900) {
+          combatCleanseReset = false;
+          combatLastMilkAt = now;
+          stopLivePathFollow();
+          drinkUtilityItem(honey, 'honey_bottle').catch(() => {});
+          return;
+        }
+      } else if (milk && milkSafe && (isTechno ? severeDebuff : activeDebuffs.some((d) => d === 'wither' || d === 'poison' || d === 'weakness' || d === 'slowness'))) {
+        if (!combatCleanseReset) {
+          combatCleanseReset = true;
+          combatCleanseStartedAt = now;
+        }
+        if (centerDist >= 4.2 || bot.health <= 10 || now - combatCleanseStartedAt >= 1000) {
+          combatCleanseReset = false;
+          combatLastMilkAt = now;
+          stopLivePathFollow();
+          drinkUtilityItem(milk, 'milk_bucket').catch(() => {});
+          return;
+        }
+      } else {
+        combatCleanseReset = false;
+      }
+
+      if (combatCleanseReset) {
+        stopLivePathFollow();
+        let awayDx = botPos.x - target.position.x;
+        let awayDz = botPos.z - target.position.z;
+        if (Math.hypot(awayDx, awayDz) < 0.05) {
+          awayDx = -Math.sin(bot.entity.yaw);
+          awayDz = -Math.cos(bot.entity.yaw);
+        }
+        smoothLookToward(botPos.offset(awayDx * 3, 1.4, awayDz * 3), profile.maxTurnDeg + 2, profile.turnGain);
+        const safeFwd = hasFloorBelow(botPos.offset(-Math.sin(bot.entity.yaw) * 1.4, 0, -Math.cos(bot.entity.yaw) * 1.4));
+        setMoveControls(safeFwd, false, false, false, safeFwd && bot.entity.onGround && !onSkyBase && !outOfFood, safeFwd && !outOfFood);
+        return;
+      }
+    } else if (activeDebuffs.length === 0) {
+      combatCleanseReset = false;
+    }
+  }
+
+  // ---- INSTANT HEALING & BUFF POTIONS (technoblade mode) ----
   if (isTechno && cfg.autoPotions && !isEating && !combatEquipBusy) {
     if (bot.health <= 12 && now - combatLastHealPotAt > 3500) {
-      const healPot = findSplashPotion('healing');
+      const healPot = findPotion('healing', true);
       if (healPot) {
         combatLastHealPotAt = now;
         stopLivePathFollow();
-        throwSplashPotionAtFeet(healPot, 'healing').catch(() => {});
+        usePotionItem(healPot, 'healing').catch(() => {});
         return;
       }
     }
     if (!combatBuffedThisFight && now - combatLastBuffPotAt > 2000 && centerDist >= 3.0 && targetDy < 3.0) {
       const buffPot =
-        (!hasBotEffect('strength') && findSplashPotion('strength')) ||
-        (!hasBotEffect('speed') && findSplashPotion('swiftness')) ||
-        (!hasBotEffect('regeneration') && findSplashPotion('regeneration')) ||
+        (!hasBotEffect('strength') && findPotion('strength', true)) ||
+        (!hasBotEffect('speed') && findPotion('swiftness', true)) ||
+        (!hasBotEffect('regeneration') && findPotion('regeneration', true)) ||
         null;
       if (buffPot) {
         combatLastBuffPotAt = now;
         stopLivePathFollow();
-        throwSplashPotionAtFeet(buffPot, getPotionKind(buffPot) || 'buff').catch(() => {});
+        usePotionItem(buffPot, getPotionKind(buffPot) || 'buff').catch(() => {});
         return;
       }
       combatBuffedThisFight = true;
@@ -2209,9 +3006,7 @@ function runCombatTick() {
   const { rawDist, predDist, aimPoint } = getNearestHitboxInfo(eyePos, target, profile.leadTicks);
   const canSee = hasLineOfSight(eyePos, aimPoint);
   const isPillaredUp = targetDy >= 2.2 && horizDist <= 9.5;
-  const allowTerrainMod = !onSkyBase && !manualDigOff;
 
-  // Cancel active bow charge if enemy closed right into melee range or sight broke
   if (combatBowCharging) {
     const bowAim = getProjectileAimAngles(eyePos, target, 3.0, 0.05);
     smoothLookAngles(bowAim.yaw, bowAim.pitch, profile.maxTurnDeg + 1, profile.turnGain);
@@ -2228,14 +3023,12 @@ function runCombatTick() {
       console.log(`[COMBAT] Shot bow (horiz=${bowAim.horiz.toFixed(1)}, dy=${targetDy.toFixed(1)}).`);
       return;
     } else {
-      // Gentle strafe while drawing bow (no sprinting)
       const bowStrafe = !onSkyBase && !isPillaredUp;
       setMoveControls(false, false, bowStrafe && combatStrafeDir === 'left', bowStrafe && combatStrafeDir === 'right', false, false);
       return;
     }
   }
 
-  // Cancel active crossbow charge if close melee range or sight broke
   if (combatCrossbowCharging) {
     const cbAim = getProjectileAimAngles(eyePos, target, 3.15, 0.05);
     smoothLookAngles(cbAim.yaw, cbAim.pitch, profile.maxTurnDeg + 1, profile.turnGain);
@@ -2246,7 +3039,7 @@ function runCombatTick() {
     } else if (now - combatCrossbowStartAt >= 1290) {
       try { bot.deactivateItem(); } catch {}
       combatCrossbowCharging = false;
-      combatLastCrossbowAt = now - 2600; // fire on next tick
+      combatLastCrossbowAt = now - 2600;
       return;
     } else {
       setMoveControls(centerDist > 8, false, false, false, bot.entity.isCollidedHorizontally && bot.entity.onGround, false);
@@ -2254,9 +3047,8 @@ function runCombatTick() {
     }
   }
 
-  // ---- ANTI-PILLAR COUNTER (target pillared >= 2.2 blocks above bot) ----
+  // ---- ANTI-PILLAR COUNTER ----
   if (isPillaredUp && !isEating && rawDist > profile.maxReach - 0.1) {
-    // 1. Break the block directly under their feet (or sand/gravel column) to drop them
     if (allowTerrainMod && now - combatLastObstacleDigAt > 900) {
       const breakBlock = findPillarBlockToBreak(target, botPos, eyePos);
       if (breakBlock) {
@@ -2267,7 +3059,6 @@ function runCombatTick() {
       }
     }
 
-    // 2. Shoot them off the pillar with a charged Crossbow or Bow (works even at close horizontal range!)
     if (canSee && centerDist >= 3.2 && centerDist <= 26) {
       if (cfg.autoCrossbow && now - combatLastCrossbowAt > 2400) {
         const charged = bot.inventory.items().find((i) => isCrossbowCharged(i));
@@ -2304,7 +3095,6 @@ function runCombatTick() {
       }
     }
 
-    // 3. Ender Pearl directly onto the top of their pillar (if safe HP)
     if (
       cfg.autoPearls &&
       allowTerrainMod &&
@@ -2321,12 +3111,11 @@ function runCombatTick() {
       return;
     }
 
-    // 4. Direct smart pillar-up alongside the player (never climbs > 18 blocks above fight start without reset)
     if (
       cfg.autoPillar &&
       allowTerrainMod &&
       countScaffoldBlocks() >= 2 &&
-      botPos.y - combatStartY < 18 &&
+      botPos.y - combatStartY < cfg.maxPillarHeight &&
       now >= combatPillarBackoffUntil &&
       now - combatLastPillarAttemptAt > 480
     ) {
@@ -2335,7 +3124,6 @@ function runCombatTick() {
         pillarUpOneBlock().catch(() => {});
         return;
       }
-      // Step slightly out from directly underneath their pillar OR move closer to it
       stopLivePathFollow();
       smoothLookToward(target.position.offset(0, 0.5, 0), profile.maxTurnDeg, profile.turnGain);
       const stepBack = horizDist < 1.15;
@@ -2344,14 +3132,13 @@ function runCombatTick() {
       return;
     }
 
-    // 5. Fallback: use dynamic pathfinder (with allow1by1towers + scaffoldingBlocks) to climb around trees/cliffs
     if (!combatPathActive && allowTerrainMod && now - combatPathFailedAt > 1800) {
       startLivePathFollow(target, onSkyBase);
       return;
     }
   }
 
-  // ---- MID-RANGE CATCH-UP (horizontal runner) ----
+  // ---- MID-RANGE CATCH-UP ----
   if (
     isTechno &&
     cfg.autoPearls &&
@@ -2423,7 +3210,6 @@ function runCombatTick() {
   // ---- TREE / OBSTACLE PATHING & STUCK RECOVERY ----
   const obstacle = rawDist > 3.1 ? findObstacleAhead(botPos, target.position) : null;
 
-  // Break blocking leaf / vine / cobweb / bush straight ahead when chasing off sky base
   if (obstacle?.type === 'clearable' && allowTerrainMod && !isEating && now - combatLastObstacleDigAt > 750) {
     stopLivePathFollow();
     combatLastObstacleDigAt = now;
@@ -2431,7 +3217,6 @@ function runCombatTick() {
     return;
   }
 
-  // Track horizontal progress to catch tree/fence/corner stalls even when canSee is true
   let isStuck = false;
   if (rawDist > 3.1 && !isEating && !combatBlocking) {
     if (!combatProgressPos) {
@@ -2450,7 +3235,6 @@ function runCombatTick() {
     combatProgressCheckAt = now;
   }
 
-  // While pathfinder is running, keep checking arrival, stuckness, and noPath fallbacks
   if (combatPathActive) {
     if (canSee && rawDist <= 3.1 && Math.abs(targetDy) <= 2.1 && !obstacle) {
       stopLivePathFollow();
@@ -2464,7 +3248,6 @@ function runCombatTick() {
     }
   }
 
-  // Active lateral detour around a tree trunk or corner
   if (now < combatDetourUntil) {
     smoothLookToward(aimPoint, profile.maxTurnDeg, profile.turnGain);
     const hop = bot.entity.isCollidedHorizontally && bot.entity.onGround && !onSkyBase;
@@ -2472,7 +3255,6 @@ function runCombatTick() {
     return;
   }
 
-  // Start dynamic pathfinder when LOS is lost OR solid trunk/wall is directly ahead OR movement stalled
   if (rawDist > 3.1 && !isEating) {
     if (!canSee) {
       if (!combatLostSightAt) combatLostSightAt = now;
@@ -2488,13 +3270,39 @@ function runCombatTick() {
         startLivePathFollow(target, onSkyBase);
         return;
       }
-      // Pathfinder failed recently — steer around the obstacle directly instead of freezing
       combatDetourDir = chooseClearDetourSide(botPos, target.position);
       combatDetourUntil = now + Math.floor(rand(650, 950));
       return;
     }
   } else {
     combatLostSightAt = 0;
+  }
+
+  // ---- OFFENSIVE LAVA BUCKET (burns player, bypasses shields, disrupts eating) ----
+  if (
+    cfg.autoLava &&
+    allowTerrainMod &&
+    target.type === 'player' &&
+    hasLavaBucket &&
+    !combatLavaPlacedPos &&
+    !isEating &&
+    !combatEquipBusy &&
+    targetDy <= 1.2 &&
+    !isTargetBurningOrInFluid(target)
+  ) {
+    const targetBusy = isTargetUsingItem(target);
+    const lavaCd = targetBusy ? Math.min(profile.lavaCooldownMs, 3500) : profile.lavaCooldownMs;
+    const minSafeDist = hasFireRes ? 1.2 : 2.15;
+    if (
+      now - combatLastLavaAt >= lavaCd &&
+      horizDist >= minSafeDist &&
+      centerDist <= 4.35 &&
+      canSee
+    ) {
+      stopLivePathFollow();
+      placeLavaAtTarget(target).catch(() => {});
+      return;
+    }
   }
 
   // ---- MELEE COMBAT LOOP ----
@@ -2519,24 +3327,27 @@ function runCombatTick() {
     combatLastStrafeFlipAt = now;
   }
 
+  if (hazards.inFire && !hasFireRes && !onSkyBase) {
+    combatStrafeSwitchAt = now + 450;
+  }
+
   const rightVecX = Math.cos(bot.entity.yaw);
   const rightVecZ = -Math.sin(bot.entity.yaw);
   const strafeSign = combatStrafeDir === 'left' ? -1 : 1;
   const strafeDest = botPos.offset(rightVecX * strafeSign * 1.3, 0, rightVecZ * strafeSign * 1.3);
-  if (!hasFloorBelow(strafeDest) && now - combatLastStrafeFlipAt > 600) {
+  if ((!hasFloorBelow(strafeDest) || (!hasFireRes && isNearPlacedLava(strafeDest))) && now - combatLastStrafeFlipAt > 600) {
     combatStrafeDir = combatStrafeDir === 'left' ? 'right' : 'left';
     combatLastStrafeFlipAt = now;
   }
 
   const fwdDest = botPos.offset(-Math.sin(bot.entity.yaw) * 1.3, 0, -Math.cos(bot.entity.yaw) * 1.3);
-  const safeFwd = !onSkyBase || hasFloorBelow(fwdDest);
+  const safeFwd = (!onSkyBase || hasFloorBelow(fwdDest)) && (hasFireRes || !isNearPlacedLava(fwdDest));
 
   const takenCombo = isTechno && combatTakenStreak >= 2 && rawDist < 2.25;
   const shouldSTap = !onSkyBase && (rawDist < profile.sTapDist || takenCombo);
   const shouldMoveForward = safeFwd && !shouldSTap && rawDist > (combatCritJumpActive ? 1.95 : 1.75);
   const shouldStrafe = centerDist < 6.0 && !isEating;
 
-  // Knockback jump-reset when hit on ground
   if (
     isTechno &&
     !isEating &&
@@ -2551,7 +3362,6 @@ function runCombatTick() {
     combatJumpResetHoldUntil = now + 155;
   }
 
-  // Deliberate visible jump arcs for crits (boosted automatically when out of food)
   const msUntilSwing = combatNextAttackAt - now;
   const targetBlocking = isTargetBlockingWithShield(target);
   const shieldBrokenWindow = now < combatTargetShieldBrokenUntil;
@@ -3078,7 +3888,6 @@ function startBot() {
     handleShowDialog(instance, packet);
   });
 
-  // Pathfinder failure listener so tree/pillar routing falls back smoothly instead of stalling
   instance.on('path_update', (results) => {
     if (bot !== instance || !combatPathActive) return;
     if (results?.status === 'noPath' || results?.status === 'timeout') {
@@ -3098,7 +3907,6 @@ function startBot() {
     }
   });
 
-  // Totem-pop packet (entity status 35) with human-like reaction delay
   instance._client.on('entity_status', (packet) => {
     if (bot !== instance || !instance.entity) return;
     if (packet?.entityId === instance.entity.id && packet?.entityStatus === 35) {
@@ -3194,7 +4002,7 @@ function startBot() {
       cfg.ownerMc &&
       (attacker.username || '').toLowerCase() === cfg.ownerMc.toLowerCase()
     ) {
-      return; // Never auto-attack owner
+      return;
     }
 
     combatLastDefendTrigger = now;
@@ -3545,7 +4353,12 @@ discord.on('messageCreate', async (message) => {
     const gapples =
       countItemInInvAndOffhand('golden_apple') + countItemInInvAndOffhand('enchanted_golden_apple');
     const pearls = countItemInInvAndOffhand('ender_pearl');
-    const healPots = countSplashPotions('healing');
+    const healPots = countPotions('healing');
+    const fireResPots = countPotions('fire_resistance');
+    const water = countItemInInvAndOffhand('water_bucket');
+    const lava = countItemInInvAndOffhand('lava_bucket');
+    const milk = countItemInInvAndOffhand('milk_bucket');
+    const obs = countItemInInvAndOffhand('obsidian') + countItemInInvAndOffhand('crying_obsidian');
     const blocks = countScaffoldBlocks();
     const combatStr = isFighting
       ? `FIGHTING${isInCombat() ? ` (${getCombatRemainingSec().toFixed(1)}s tag)` : ''}`
@@ -3554,7 +4367,8 @@ discord.on('messageCreate', async (message) => {
         : 'clear';
     return reply(
       `Pos: (${p.x}, ${p.y}, ${p.z}) | HP: ${bot.health} | Food: ${bot.food} | Helmet: \`${head}\` | Offhand: \`${off}\` | ` +
-        `Totems: ${totems} | Gapples: ${gapples} | Pearls: ${pearls} | HealPots: ${healPots} | Blocks: ${blocks} | ` +
+        `Totems: ${totems} | Gapples: ${gapples} | Pearls: ${pearls} | HealPots: ${healPots} | FireRes: ${fireResPots} | ` +
+        `Water: ${water} | Lava: ${lava} | Milk: ${milk} | Obs: ${obs} | Blocks: ${blocks} | ` +
         `Auth: ${authDone ? 'done' : 'pending'} | Combat: ${combatStr} | PvP: ${pvpMode} | Crits: ${combatAllowCrits ? 'on' : 'off'}`
     );
   }
@@ -3578,7 +4392,7 @@ discord.on('messageCreate', async (message) => {
     combatRetreating = false;
     return reply(
       pvpMode === 'technoblade'
-        ? 'PvP mode set to **technoblade** (smooth human-like tracking, tree/obstacle detour, anti-pillar break/bow/pearl/climb, axe shield-breaks, stays in PvP).'
+        ? 'PvP mode set to **technoblade** (offensive lava bucket + scoop-back, hazard/blast/cobweb/debuff counters, smooth tracking, tree detour, anti-pillar, axe shield-breaks, stays in PvP).'
         : `PvP mode set to **${pvpMode}**.`
     );
   }
@@ -3627,7 +4441,7 @@ discord.on('messageCreate', async (message) => {
         '`!mine iron_ore 8` (add `--force` near sky base) • `!sleep` • `!autosleep on` / `!autosleep off` • `!sort` • `!wearhead` • `!weararmor`',
         '`!sethome base` • `!sethome ground` • `!home base` • `!home ground` • `!base` • `!ground` • `!homes` • `!forgethome ground` • `!dig on` / `!dig off`',
         '`!tpa` or `!tpa Steve` • `!tpaccept` • `!raw /list`',
-        '*(During PvP/combat, `/home` is strictly blocked under every condition — including out of food or low HP.)*',
+        '*(Auto-counters active: offensive lava bucket + scoop-back, lava/fire water + Fire Res, cobweb wash/cut, crystal/anchor blast cover + Blast Prot swap, honey/milk debuff cleanse. `/home` stays blocked during PvP.)*',
       ].join('\n')
     );
   }
@@ -3780,7 +4594,7 @@ discord.on('messageCreate', async (message) => {
   }
 
   if (cmd === 'weararmor') {
-    if (isFighting) return reply('Cannot manually swap armor mid-fight (broken pieces auto-replace in technoblade mode).');
+    if (isFighting) return reply('Cannot manually swap armor mid-fight (broken pieces & Blast Prot swap automatically).');
     if (isEating) return reply('Bot is eating — try `!weararmor` again in a moment.');
     const equipped = await equipBestArmor();
     return reply(
