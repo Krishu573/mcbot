@@ -25,6 +25,13 @@ const { Client, GatewayIntentBits, Partials } = require('discord.js');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
+function normalizePvpMode(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'technoblade' || v === 'techno') return 'technoblade';
+  if (v === 'aggressive' || v === 'aggro') return 'aggressive';
+  return 'legit';
+}
+
 // ---------------- Config & Persistent State ----------------
 const cfg = {
   host: (process.env.MC_HOST || '').trim(),
@@ -53,9 +60,13 @@ const cfg = {
   combatTagMobs: process.env.COMBAT_TAG_MOBS === 'true',
   autoDefend: process.env.AUTO_DEFEND !== 'false',
   autoTotem: process.env.AUTO_TOTEM !== 'false',
-  pvpMode: (process.env.PVP_MODE || 'legit').trim().toLowerCase() === 'aggressive' ? 'aggressive' : 'legit',
+  autoPearls: process.env.AUTO_PEARLS !== 'false',
+  autoPotions: process.env.AUTO_POTIONS !== 'false',
+  autoCrossbow: process.env.AUTO_CROSSBOW !== 'false',
+  autoBow: process.env.AUTO_BOW !== 'false',
+  autoPillar: process.env.AUTO_PILLAR !== 'false',
+  pvpMode: normalizePvpMode(process.env.PVP_MODE),
   pvpCrits: (process.env.PVP_CRITS || 'on').trim().toLowerCase() !== 'off',
-  pvpRetreatHp: Number(process.env.PVP_RETREAT_HP || 6),
 };
 
 if (!cfg.host || !cfg.username || !cfg.discordToken || !cfg.discordOwnerId) {
@@ -189,6 +200,7 @@ let combatMonitorInterval = null;
 let spawnAuthTimer = null;
 
 let manualHoldOffline = false;
+let manualDigOff = false;
 let forceStayOnline = false;
 let pendingScheduledLogout = false;
 let pendingManualLogout = false;
@@ -212,17 +224,16 @@ let authFailedPause = false;
 let pendingAuthMode = null;
 let lastAuthSent = 0;
 
-// Combat-tag & queued home state
+// Combat-tag state (does not auto-return home)
 let combatUntil = 0;
 let combatSafeAfter = 0;
 let lastCombatNotify = 0;
-let pendingHome = null;
 let entitySwingMap = new Map();
 
 // Pro combat state
+let combatSessionId = 0;
 let combatTarget = null;
-let combatRetreating = false;
-let combatLastAttackAt = 0;
+let combatRetreating = false; // only true when user manually runs !retreat
 let combatNextAttackAt = 0;
 let combatSprintResetUntil = 0;
 let combatStrafeDir = Math.random() < 0.5 ? 'left' : 'right';
@@ -234,14 +245,52 @@ let combatBlocking = false;
 let combatBlockStartedAt = 0;
 let combatLastOffhandCheck = 0;
 let combatLastWeaponCheck = 0;
+let combatLastArmorCheck = 0;
 let combatWantAxeUntil = 0;
+let combatWantAxeForShield = false;
 let combatLastDefendTrigger = 0;
 let combatLastHealAttempt = 0;
 let combatLostSightAt = 0;
+let combatHealReset = false;
+let combatHealResetStartedAt = 0;
+let combatHealWeaveDir = 'left';
+let combatHealWeaveAt = 0;
+let combatLastHurtAt = 0;
+let combatTotemCount = 0;
+let combatLastTotemPopAt = 0;
+let combatTotemTimer = null;
+let combatJumpResetHoldUntil = 0;
+let combatComboHits = 0;
+let combatTakenStreak = 0;
+let combatFallPeakY = 0;
+let combatStartY = 0;
+let combatLastPearlAt = 0;
+let combatLastHealPotAt = 0;
+let combatLastBuffPotAt = 0;
+let combatLastCrossbowAt = 0;
+let combatCrossbowCharging = false;
+let combatCrossbowStartAt = 0;
+let combatLastBowAt = 0;
+let combatBowCharging = false;
+let combatBowStartAt = 0;
+let combatBowFullDrawMs = 1020;
+let combatUsingUtility = false;
+let combatNotifiedNoFood = false;
+let combatBuffedThisFight = false;
 
+// Pathing, anti-tree stuck recovery, and anti-pillar state
 let combatEquipBusy = false;
 let combatPathActive = false;
-let combatClosingIn = true;
+let combatPathStartedAt = 0;
+let combatPathFailedAt = 0;
+let combatProgressPos = null;
+let combatProgressCheckAt = 0;
+let combatDetourUntil = 0;
+let combatDetourDir = 'left';
+let combatLastObstacleDigAt = 0;
+let combatLastPillarAttemptAt = 0;
+let combatPillarFailCount = 0;
+let combatPillarBackoffUntil = 0;
 let combatCritJumpActive = false;
 let combatJumpStartedAt = 0;
 let combatJumpHoldUntil = 0;
@@ -327,7 +376,6 @@ function inspectTextForCombatTag(rawText) {
   if (!clean) return;
   const lower = clean.toLowerCase();
 
-  // Tag expired announcements
   if (
     lower.includes('no longer in combat') ||
     lower.includes('combat tag ended') ||
@@ -340,7 +388,6 @@ function inspectTextForCombatTag(rawText) {
     return;
   }
 
-  // Active tag announcements / actionbars / bossbars
   const mentionsCombat =
     /\bin\s*combat\b/.test(lower) ||
     /\bcombat[\s-]*tag(?:ged)?\b/.test(lower) ||
@@ -353,7 +400,6 @@ function inspectTextForCombatTag(rawText) {
 
   if (!mentionsCombat) return;
 
-  // Parse countdown like "12s", "12.4s", or "12 seconds"
   const secMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b/);
   const parsedSecs = secMatch ? Math.ceil(Number(secMatch[1])) : cfg.combatTagSeconds;
   tagCombat('server tag', parsedSecs, true);
@@ -384,7 +430,8 @@ function clearTimers() {
   if (eatInterval) clearInterval(eatInterval);
   if (combatMonitorInterval) clearInterval(combatMonitorInterval);
   if (spawnAuthTimer) clearTimeout(spawnAuthTimer);
-  sessionTimer = reconnectTimer = idleTimer = eatInterval = combatMonitorInterval = spawnAuthTimer = null;
+  if (combatTotemTimer) clearTimeout(combatTotemTimer);
+  sessionTimer = reconnectTimer = idleTimer = eatInterval = combatMonitorInterval = spawnAuthTimer = combatTotemTimer = null;
 }
 
 function scheduleNextSession() {
@@ -399,7 +446,7 @@ function scheduleNextSession() {
     if (isInCombat() || isFighting) {
       pendingScheduledLogout = true;
       notify(
-        `Scheduled break delayed — still in combat (${getCombatRemainingSec().toFixed(1)}s left). Will disconnect once safe.`
+        `Scheduled break delayed — still in combat (${getCombatRemainingSec().toFixed(1)}s left). Staying to fight.`
       );
       return;
     }
@@ -433,13 +480,13 @@ function disconnectBot(holdOffline = true) {
   manualHoldOffline = holdOffline;
   pendingScheduledLogout = false;
   pendingManualLogout = false;
-  pendingHome = null;
   stopCombat(true);
   clearTimers();
   busy = false;
   isEating = false;
   isEquippingArmor = false;
   combatEquipBusy = false;
+  combatUsingUtility = false;
   isTryingToSleep = false;
   currentMovements = null;
   combatUntil = 0;
@@ -567,13 +614,13 @@ async function handleShowDialog(instance, packet) {
 
 // ---------------- Locator Bar Stealth: Player Head ----------------
 const KEEP_ITEMS_RE =
-  /(_head|_skull|carved_pumpkin|sword|pickaxe|axe|shovel|hoe|helmet|chestplate|leggings|boots|shield|bow|crossbow|arrow|totem|cooked_|bread|apple|carrot|potato|steak|porkchop|mutton|chicken|salmon|cod|berries|golden_)/;
+  /(_head|_skull|carved_pumpkin|sword|pickaxe|axe|shovel|hoe|mace|trident|crossbow|bow|arrow|firework_rocket|ender_pearl|splash_potion|potion|helmet|chestplate|leggings|boots|shield|totem|cooked_|bread|apple|carrot|potato|steak|porkchop|mutton|chicken|salmon|cod|berries|golden_)/;
 
 async function equipPlayerHead() {
   if (!bot) return false;
-  const equipped = bot.inventory.slots[5]; // Helmet slot — never replaced by combat gear
+  const equipped = bot.inventory.slots[5]; // Helmet slot — reserved for player_head
   if (equipped && equipped.name === 'player_head') return true;
-  if (isEating || combatEquipBusy) return false;
+  if (isEating || combatEquipBusy || combatUsingUtility) return false;
 
   const head = bot.inventory.items().find((i) => i.name === 'player_head');
   if (!head) return false;
@@ -589,6 +636,100 @@ async function equipPlayerHead() {
   } finally {
     combatEquipBusy = false;
   }
+}
+
+// ---------------- 1.21.4 + Legacy Enchantment & Component Parsers ----------------
+function parseItemEnchants(item) {
+  const map = {};
+  if (!item) return map;
+
+  if (Array.isArray(item.enchants)) {
+    for (const e of item.enchants) {
+      const name = String(e?.name || '').toLowerCase().replace(/^minecraft:/, '');
+      const lvl = Number(e?.lvl || 0);
+      if (name && lvl > 0) map[name] = Math.max(map[name] || 0, lvl);
+    }
+  }
+
+  if (Array.isArray(item.components)) {
+    for (const comp of item.components) {
+      if (comp?.type === 'enchantments' || comp?.type === 'stored_enchantments') {
+        const list = comp?.data?.enchantments || comp?.data?.levels || comp?.data;
+        if (Array.isArray(list)) {
+          for (const e of list) {
+            const rawName =
+              typeof e?.id === 'number'
+                ? String(bot?.registry?.enchantments?.[e.id]?.name || '')
+                : String(e?.id ?? e?.name ?? '');
+            const cleanName = rawName.toLowerCase().replace(/^minecraft:/, '');
+            const lvl = Number(e?.level ?? e?.lvl ?? 0);
+            if (cleanName && lvl > 0) map[cleanName] = Math.max(map[cleanName] || 0, lvl);
+          }
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function getPotionKind(item) {
+  if (!item || item.name !== 'splash_potion') return null;
+  let metaText = '';
+  try {
+    if (Array.isArray(item.components)) {
+      const pComp = item.components.find((c) => c?.type === 'potion_contents');
+      if (pComp) metaText = safeJson(pComp.data).toLowerCase();
+    }
+    if (!metaText && item.nbt) {
+      metaText = safeJson(simplifyNbt(item.nbt)).toLowerCase();
+    }
+  } catch {
+    return null;
+  }
+  if (!metaText) return null;
+  if (/(harming|poison|weakness|slowness|oozing|infested|weaving|wind_charged)/.test(metaText)) {
+    return null;
+  }
+  if (/\b(?:minecraft:)?strong_healing\b|\b(?:minecraft:)?healing\b/.test(metaText)) return 'healing';
+  if (/\b(?:minecraft:)?(?:strong_|long_)?swiftness\b/.test(metaText)) return 'swiftness';
+  if (/\b(?:minecraft:)?(?:strong_|long_)?strength\b/.test(metaText)) return 'strength';
+  if (/\b(?:minecraft:)?(?:strong_|long_)?regeneration\b/.test(metaText)) return 'regeneration';
+  return null;
+}
+
+function isCrossbowCharged(item) {
+  if (!item || item.name !== 'crossbow') return false;
+  try {
+    if (Array.isArray(item.components)) {
+      const c = item.components.find((x) => x?.type === 'charged_projectiles');
+      if (c && Array.isArray(c.data) && c.data.length > 0) return true;
+      if (c && c.data && !Array.isArray(c.data)) {
+        const s = safeJson(c.data).toLowerCase();
+        return s.includes('arrow') || s.includes('firework');
+      }
+    }
+    if (item.nbt) {
+      const flat = simplifyNbt(item.nbt);
+      if (flat?.Charged === 1 || flat?.Charged === true) return true;
+      if (Array.isArray(flat?.ChargedProjectiles) && flat.ChargedProjectiles.length > 0) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function hasBotEffect(effectName) {
+  if (!bot?.entity?.effects) return false;
+  const effByName = bot.registry?.effectsByName?.[effectName];
+  if (!effByName) return false;
+  return Boolean(bot.entity.effects[effByName.id]);
+}
+
+function getBotEffectLevel(effectName) {
+  if (!bot?.entity?.effects) return 0;
+  const effByName = bot.registry?.effectsByName?.[effectName];
+  if (!effByName) return 0;
+  const active = bot.entity.effects[effByName.id];
+  return active ? Number(active.amplifier ?? 0) + 1 : 0;
 }
 
 // ---------------- Auto-Armor (keeps helmet slot reserved for player_head) ----------------
@@ -612,19 +753,20 @@ function getArmorScore(item, suffix) {
   const tier = item.name.slice(0, -suffix.length);
   let score = ARMOR_TIER_SCORE[tier] || 50;
 
-  if (Array.isArray(item.enchants)) {
-    for (const e of item.enchants) {
-      const n = String(e.name || '').toLowerCase();
-      const lvl = Number(e.lvl || 0);
-      if (n === 'protection') score += lvl * 12;
-      else if (n === 'unbreaking' || n === 'mending') score += lvl * 2;
-    }
-  }
+  const ench = parseItemEnchants(item);
+  if (ench.protection) score += ench.protection * 18;
+  if (ench.blast_protection) score += ench.blast_protection * 6;
+  if (ench.fire_protection) score += ench.fire_protection * 4;
+  if (ench.projectile_protection) score += ench.projectile_protection * 5;
+  if (ench.feather_falling) score += ench.feather_falling * 5;
+  if (ench.thorns) score += ench.thorns * 3;
+  if (ench.unbreaking) score += ench.unbreaking * 3;
+  if (ench.mending) score += 5;
   return score;
 }
 
-async function equipBestArmor({ allowInCombat = false } = {}) {
-  if (!bot || isEating || isEquippingArmor || combatEquipBusy) return [];
+async function equipBestArmor({ allowInCombat = false, emptyOnly = false } = {}) {
+  if (!bot || isEating || isEquippingArmor || combatEquipBusy || combatUsingUtility) return [];
   if (isFighting && !allowInCombat) return [];
   isEquippingArmor = true;
   combatEquipBusy = true;
@@ -634,6 +776,7 @@ async function equipBestArmor({ allowInCombat = false } = {}) {
     for (const { slotIndex, dest, suffix } of ARMOR_SLOTS) {
       if (!bot) break;
       const current = bot.inventory.slots[slotIndex];
+      if (emptyOnly && current) continue;
       const currentScore = getArmorScore(current, suffix);
 
       const candidates = bot.inventory
@@ -648,7 +791,7 @@ async function equipBestArmor({ allowInCombat = false } = {}) {
         await bot.equip(best, dest);
         equippedNow.push(best.name);
         console.log(`[ARMOR] Equipped ${best.name} (${dest}).`);
-        await randDelay(150, 300);
+        await randDelay(110, 210);
       } catch (err) {
         console.log(`[ARMOR] Could not equip ${best.name}:`, err.message);
       }
@@ -660,7 +803,7 @@ async function equipBestArmor({ allowInCombat = false } = {}) {
   return equippedNow;
 }
 
-// ---------------- Auto-Eat & Golden Apples ----------------
+// ---------------- Inventory Helpers & Auto-Eat ----------------
 const BANNED_FOODS = new Set([
   'rotten_flesh',
   'spider_eye',
@@ -669,16 +812,195 @@ const BANNED_FOODS = new Set([
   'chorus_fruit',
 ]);
 
-async function eatBestItem(preferGapple = false) {
-  if (!bot || isEating || combatEquipBusy || !bot.entity || bot.isSleeping) return false;
+const SCAFFOLD_BLOCK_NAMES = [
+  'dirt',
+  'coarse_dirt',
+  'cobblestone',
+  'cobbled_deepslate',
+  'netherrack',
+  'stone',
+  'andesite',
+  'diorite',
+  'granite',
+  'tuff',
+  'deepslate',
+  'sandstone',
+  'red_sandstone',
+  'oak_planks',
+  'spruce_planks',
+  'birch_planks',
+  'jungle_planks',
+  'acacia_planks',
+  'dark_oak_planks',
+  'mangrove_planks',
+  'cherry_planks',
+  'bamboo_planks',
+  'grass_block',
+  'oak_log',
+  'spruce_log',
+  'birch_log',
+];
+const SCAFFOLD_BLOCK_SET = new Set(SCAFFOLD_BLOCK_NAMES);
+
+const PROTECTED_PILLAR_BLOCKS = new Set([
+  'bedrock',
+  'obsidian',
+  'crying_obsidian',
+  'reinforced_deepslate',
+  'barrier',
+  'chest',
+  'trapped_chest',
+  'ender_chest',
+  'barrel',
+  'spawner',
+  'enchanting_table',
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
+  'water',
+  'flowing_water',
+  'lava',
+  'flowing_lava',
+]);
+
+const GRAVITY_BLOCKS = new Set([
+  'sand',
+  'red_sand',
+  'gravel',
+  'white_concrete_powder',
+  'orange_concrete_powder',
+  'magenta_concrete_powder',
+  'light_blue_concrete_powder',
+  'yellow_concrete_powder',
+  'lime_concrete_powder',
+  'pink_concrete_powder',
+  'gray_concrete_powder',
+  'light_gray_concrete_powder',
+  'cyan_concrete_powder',
+  'purple_concrete_powder',
+  'blue_concrete_powder',
+  'brown_concrete_powder',
+  'green_concrete_powder',
+  'red_concrete_powder',
+  'black_concrete_powder',
+]);
+
+function countItemInInvAndOffhand(name) {
+  if (!bot) return 0;
+  const items = bot.inventory.items();
+  let total = 0;
+  let sawOffhand = false;
+  for (const item of items) {
+    if (item.slot === 45) sawOffhand = true;
+    if (item.name === name) total += item.count;
+  }
+  const off = bot.inventory.slots[45];
+  if (!sawOffhand && off && off.name === name) {
+    total += off.count;
+  }
+  return total;
+}
+
+function countSplashPotions(kind) {
+  if (!bot) return 0;
+  return bot.inventory.items().filter((i) => getPotionKind(i) === kind).reduce((s, i) => s + i.count, 0);
+}
+
+function findSplashPotion(kind) {
+  if (!bot) return null;
+  return bot.inventory.items().find((i) => getPotionKind(i) === kind) || null;
+}
+
+function findScaffoldBlockItem() {
+  if (!bot) return null;
+  const items = bot.inventory.items();
+  for (const name of SCAFFOLD_BLOCK_NAMES) {
+    const found = items.find((i) => i.name === name && i.count > 0);
+    if (found) return found;
+  }
+  return null;
+}
+
+function countScaffoldBlocks() {
+  if (!bot) return 0;
+  return bot.inventory
+    .items()
+    .filter((i) => SCAFFOLD_BLOCK_SET.has(i.name))
+    .reduce((sum, i) => sum + i.count, 0);
+}
+
+function hasAnyGapple() {
+  if (!bot) return false;
+  return bot.inventory
+    .items()
+    .some((i) => i.name === 'golden_apple' || i.name === 'enchanted_golden_apple');
+}
+
+function hasAnyEdibleFood() {
+  if (!bot) return false;
+  const foods = bot.registry.foodsByName;
+  return bot.inventory.items().some((i) => foods[i.name] && !BANNED_FOODS.has(i.name));
+}
+
+function hasAnyArrow() {
+  if (!bot) return false;
+  return bot.inventory
+    .items()
+    .some((i) => i.name === 'arrow' || i.name === 'spectral_arrow' || i.name === 'tipped_arrow');
+}
+
+function hasAnyProjectile() {
+  if (!bot) return false;
+  return hasAnyArrow() || bot.inventory.items().some((i) => i.name === 'firework_rocket');
+}
+
+function isClearableObstacle(block) {
+  if (!block || !block.name) return false;
+  const n = block.name;
+  return (
+    n.endsWith('_leaves') ||
+    n === 'vine' ||
+    n === 'cobweb' ||
+    n === 'sweet_berry_bush' ||
+    n === 'bamboo' ||
+    n === 'azalea' ||
+    n === 'flowering_azalea' ||
+    n === 'weeping_vines' ||
+    n === 'twisting_vines' ||
+    n === 'glow_lichen'
+  );
+}
+
+function isSolidObstacle(block) {
+  if (!block) return false;
+  return block.boundingBox === 'block';
+}
+
+function configureMovementsForCombat(movements, safeOnSkyBase) {
+  if (!movements || !bot) return;
+  const byName = bot.registry.blocksByName;
+  movements.scaffoldingBlocks = SCAFFOLD_BLOCK_NAMES.map((n) => byName[n]?.id).filter(Boolean);
+  const allowMods = !safeOnSkyBase && !manualDigOff;
+  movements.canDig = allowMods;
+  movements.allowParkour = allowMods;
+  movements.allow1by1towers = allowMods;
+  movements.allowFreeMotion = false;
+  movements.maxDropDown = safeOnSkyBase ? 2 : 4;
+}
+
+async function eatBestItem(preferGapple = false, saveGodApple = false) {
+  if (!bot || isEating || combatEquipBusy || combatUsingUtility || !bot.entity || bot.isSleeping) return false;
 
   const inv = bot.inventory.items();
   let chosen = null;
   if (preferGapple) {
-    chosen =
-      inv.find((i) => i.name === 'enchanted_golden_apple') ||
-      inv.find((i) => i.name === 'golden_apple') ||
-      null;
+    chosen = saveGodApple
+      ? inv.find((i) => i.name === 'golden_apple') ||
+        inv.find((i) => i.name === 'enchanted_golden_apple') ||
+        null
+      : inv.find((i) => i.name === 'enchanted_golden_apple') ||
+        inv.find((i) => i.name === 'golden_apple') ||
+        null;
   }
   if (!chosen) {
     const foods = bot.registry.foodsByName;
@@ -692,21 +1014,24 @@ async function eatBestItem(preferGapple = false) {
   const prevSlot = bot.quickBarSlot;
   isEating = true;
   combatEquipBusy = true;
-  if (combatBlocking) {
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
     try { bot.deactivateItem(); } catch {}
     combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
   }
   try {
     await bot.equip(chosen, 'hand');
     await bot.consume();
     console.log(`[EAT] Ate ${chosen.name} (food=${bot.food}, hp=${bot.health})`);
-    combatNextAttackAt = Math.max(combatNextAttackAt, Date.now() + Math.floor(rand(150, 260)));
+    combatNextAttackAt = Math.max(combatNextAttackAt, Date.now() + Math.floor(rand(110, 190)));
     return true;
   } catch (err) {
     console.log('[EAT] Consume interrupted:', err.message);
     return false;
   } finally {
     combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
     isEating = false;
     if (bot) {
       try { bot.setQuickBarSlot(prevSlot); } catch {}
@@ -715,15 +1040,14 @@ async function eatBestItem(preferGapple = false) {
 }
 
 async function checkAutoEat() {
-  if (!bot || !authDone || isEating || combatEquipBusy || !bot.entity || bot.isSleeping) return;
+  if (!bot || !authDone || isEating || combatEquipBusy || combatUsingUtility || !bot.entity || bot.isSleeping) return;
   if (isFighting) {
+    // technoblade handles heals/food via tactical kite inside runCombatTick
+    if (pvpMode === 'technoblade') return;
     if (bot.health <= 12 && Date.now() - combatLastHealAttempt > 4500) {
       combatLastHealAttempt = Date.now();
-      const gap = bot.inventory
-        .items()
-        .find((i) => i.name === 'golden_apple' || i.name === 'enchanted_golden_apple');
-      if (gap) {
-        await eatBestItem(true);
+      if (hasAnyGapple()) {
+        await eatBestItem(true, bot.health > 10);
       } else if (bot.food <= 14) {
         await eatBestItem(false);
       }
@@ -734,23 +1058,453 @@ async function checkAutoEat() {
   await eatBestItem(false);
 }
 
+// ---------------- Smooth Human-Like Rotation Helpers ----------------
+function smoothLookAngles(desiredYaw, desiredPitch, maxStepDeg, gainOverride = null) {
+  if (!bot?.entity) return 180;
+  const clampedPitch = Math.max(-Math.PI / 2 + 0.02, Math.min(Math.PI / 2 - 0.02, desiredPitch));
+  const dYaw = wrapAngle(desiredYaw - bot.entity.yaw);
+  const dPitch = clampedPitch - bot.entity.pitch;
+
+  if (Math.abs(dYaw) < 0.012 && Math.abs(dPitch) < 0.012) {
+    return (Math.hypot(dYaw, dPitch) * 180) / Math.PI;
+  }
+
+  const maxStepRad = (maxStepDeg * Math.PI) / 180;
+  const gain = gainOverride !== null ? gainOverride : getPvpProfile().turnGain;
+  const stepYaw = Math.max(-maxStepRad, Math.min(maxStepRad, dYaw * gain));
+  const stepPitch = Math.max(-maxStepRad * 0.85, Math.min(maxStepRad * 0.85, dPitch * gain));
+
+  const nextYaw = bot.entity.yaw + stepYaw;
+  const nextPitch = Math.max(-Math.PI / 2 + 0.02, Math.min(Math.PI / 2 - 0.02, bot.entity.pitch + stepPitch));
+  bot.look(nextYaw, nextPitch, true).catch(() => {});
+
+  return (Math.hypot(dYaw - stepYaw, dPitch - stepPitch) * 180) / Math.PI;
+}
+
+function smoothLookToward(targetPos, maxStepDeg, gainOverride = null) {
+  if (!bot?.entity) return 180;
+  const eye = bot.entity.position.offset(0, 1.62, 0);
+  const dx = targetPos.x - eye.x;
+  const dy = targetPos.y - eye.y;
+  const dz = targetPos.z - eye.z;
+  const horiz = Math.hypot(dx, dz);
+  const desiredYaw = Math.atan2(-dx, -dz);
+  const desiredPitch = Math.atan2(dy, horiz);
+  return smoothLookAngles(desiredYaw, desiredPitch, maxStepDeg, gainOverride);
+}
+
+async function smoothAimAtAngles(desiredYaw, desiredPitch, mySession, maxWaitMs = 450, toleranceDeg = 9) {
+  const deadline = Date.now() + maxWaitMs;
+  const profile = getPvpProfile();
+  while (Date.now() < deadline) {
+    if (!bot?.entity || !isFighting || mySession !== combatSessionId) return false;
+    const errDeg = smoothLookAngles(desiredYaw, desiredPitch, profile.maxTurnDeg + 2, 0.5);
+    if (errDeg <= toleranceDeg) return true;
+    await sleep(45);
+  }
+  return Boolean(bot?.entity && isFighting && mySession === combatSessionId);
+}
+
+async function smoothAimAtPoint(targetPos, mySession, maxWaitMs = 420, toleranceDeg = 9) {
+  if (!bot?.entity) return false;
+  const eye = bot.entity.position.offset(0, 1.62, 0);
+  const dx = targetPos.x - eye.x;
+  const dy = targetPos.y - eye.y;
+  const dz = targetPos.z - eye.z;
+  const horiz = Math.hypot(dx, dz);
+  return smoothAimAtAngles(Math.atan2(-dx, -dz), Math.atan2(dy, horiz), mySession, maxWaitMs, toleranceDeg);
+}
+
+// ---------------- Pro Combat Utilities (Smooth Potions, Pearls, Crossbow, Pillar/Tree Counters) ----------------
+async function throwSplashPotionAtFeet(potionItem, label) {
+  if (!bot?.entity || !potionItem || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(potionItem, 'hand');
+    const aimed = await smoothAimAtAngles(bot.entity.yaw, -1.48, mySession, 460, 11);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    bot.activateItem();
+    await sleep(110);
+    console.log(`[COMBAT] Splashed ${label} potion at feet.`);
+    return true;
+  } catch (err) {
+    console.log(`[COMBAT] Splash ${label} failed:`, err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function throwEnderPearlToward(destPos) {
+  if (!bot?.entity || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const pearl = bot.inventory.items().find((i) => i.name === 'ender_pearl');
+  if (!pearl) return false;
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const dx = destPos.x - eye.x;
+    const dy = destPos.y + 0.9 - eye.y;
+    const dz = destPos.z - eye.z;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz < 1.5 && dy < 3.5) return false;
+
+    // Ballistic arc for pearl (v≈1.5, g≈0.03) — works horizontally and upward onto pillars
+    const totalDist = Math.hypot(horiz, Math.max(0, dy));
+    const tTicks = totalDist / 1.48;
+    const pitch = Math.max(-0.25, Math.min(1.42, Math.atan2(dy + 0.5 * 0.03 * tTicks * tTicks, Math.max(0.4, horiz))));
+    const yaw = Math.atan2(-dx, -dz);
+
+    await bot.equip(pearl, 'hand');
+    const aimed = await smoothAimAtAngles(yaw, pitch, mySession, 480, 9);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+    bot.activateItem();
+    combatLastPearlAt = Date.now();
+    await sleep(90);
+    console.log(`[COMBAT] Threw Ender Pearl (horiz=${horiz.toFixed(1)}, dy=${dy.toFixed(1)}).`);
+    return true;
+  } catch (err) {
+    console.log('[COMBAT] Pearl throw failed:', err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+function getProjectileAimAngles(eyePos, target, speedPerTick, gravityPerTick) {
+  const dx0 = target.position.x - eyePos.x;
+  const dy0 = target.position.y + (target.height || 1.8) * 0.62 - eyePos.y;
+  const dz0 = target.position.z - eyePos.z;
+  const approxDist = Math.hypot(dx0, dy0, dz0);
+  const tTicks = Math.max(1, approxDist / Math.max(0.8, speedPerTick * 0.88));
+
+  const leadX = Math.max(-1.8, Math.min(1.8, (target.velocity?.x || 0) * tTicks * 0.5));
+  const leadZ = Math.max(-1.8, Math.min(1.8, (target.velocity?.z || 0) * tTicks * 0.5));
+  const dx = dx0 + leadX;
+  const dz = dz0 + leadZ;
+  const horiz = Math.max(0.25, Math.hypot(dx, dz));
+  const pitch = Math.max(
+    -Math.PI / 2 + 0.05,
+    Math.min(Math.PI / 2 - 0.05, Math.atan2(dy0 + 0.5 * gravityPerTick * tTicks * tTicks, horiz))
+  );
+  return { yaw: Math.atan2(-dx, -dz), pitch, horiz, totalDist: approxDist };
+}
+
+async function fireChargedCrossbow(target) {
+  if (!bot?.entity || !target?.isValid || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const crossbow = bot.inventory.items().find((i) => isCrossbowCharged(i));
+  if (!crossbow) return false;
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatBowCharging = false;
+  }
+  try {
+    await bot.equip(crossbow, 'hand');
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const { yaw, pitch, totalDist } = getProjectileAimAngles(eye, target, 3.15, 0.05);
+    const aimed = await smoothAimAtAngles(yaw, pitch, mySession, 460, 7);
+    if (!aimed || !bot?.entity || !target.isValid || mySession !== combatSessionId) return false;
+    bot.activateItem();
+    combatLastCrossbowAt = Date.now();
+    await sleep(80);
+    console.log(`[COMBAT] Fired charged crossbow (${totalDist.toFixed(1)} blocks).`);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function digSingleBlockSmooth(block, useBestTool = true) {
+  if (!bot?.entity || !block || combatEquipBusy || combatUsingUtility || isEating) return false;
+  if (!bot.canDigBlock(block)) return false;
+
+  const mySession = combatSessionId;
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+  try {
+    if (useBestTool && bot.tool?.equipForBlock) {
+      try {
+        await bot.tool.equipForBlock(block, { requireHarvest: false });
+      } catch {}
+    }
+    if (!bot?.entity || mySession !== combatSessionId) return false;
+    if (bot.digTime(block) > 2200) return false;
+
+    const center = block.position.offset(0.5, 0.5, 0.5);
+    const aimed = await smoothAimAtPoint(center, mySession, 420, 12);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+
+    setMoveControls(false, false, false, false, false, false);
+    await bot.dig(block, 'ignore');
+    console.log(`[COMBAT] Cleared block ${block.name} at (${block.position.x}, ${block.position.y}, ${block.position.z}).`);
+    return true;
+  } catch (err) {
+    console.log('[COMBAT] Dig skipped:', err.message);
+    return false;
+  } finally {
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+async function pillarUpOneBlock() {
+  if (!bot?.entity || combatEquipBusy || combatUsingUtility || isEating) return false;
+  const blockItem = findScaffoldBlockItem();
+  if (!blockItem) return false;
+
+  const mySession = combatSessionId;
+  const startPos = bot.entity.position.clone();
+  const blockBelowPos = startPos.floored().offset(0, -1, 0);
+  const blockBelow = bot.blockAt(blockBelowPos);
+  if (!blockBelow || blockBelow.boundingBox !== 'block') return false;
+
+  // Clear overhead leaf/soft block if it would block the jump
+  const headBlock = bot.blockAt(startPos.floored().offset(0, 2, 0));
+  if (headBlock && headBlock.boundingBox === 'block') {
+    if (isClearableObstacle(headBlock) && bot.canDigBlock(headBlock)) {
+      return digSingleBlockSmooth(headBlock, false);
+    }
+    return false;
+  }
+
+  combatEquipBusy = true;
+  combatUsingUtility = true;
+  combatLastPillarAttemptAt = Date.now();
+  if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+    try { bot.deactivateItem(); } catch {}
+    combatBlocking = false;
+    combatCrossbowCharging = false;
+    combatBowCharging = false;
+  }
+
+  try {
+    await bot.equip(blockItem, 'hand');
+    const lookPos = blockBelow.position.offset(0.5, 1.0, 0.5);
+    const aimed = await smoothAimAtPoint(lookPos, mySession, 420, 14);
+    if (!aimed || !bot?.entity || mySession !== combatSessionId) return false;
+
+    const startY = bot.entity.position.y;
+    setMoveControls(false, false, false, false, true, false);
+
+    // Wait until airborne high enough to place the block cleanly beneath feet
+    let placed = false;
+    const jumpDeadline = Date.now() + 420;
+    while (Date.now() < jumpDeadline) {
+      if (!bot?.entity || mySession !== combatSessionId) break;
+      if (bot.entity.position.y >= startY + 1.06) {
+        const upVec = startPos.offset(0, 1, 0).minus(startPos);
+        await bot.placeBlock(blockBelow, upVec);
+        placed = true;
+        break;
+      }
+      await sleep(20);
+    }
+
+    setMoveControls(false, false, false, false, false, false);
+    if (placed) {
+      combatPillarFailCount = 0;
+      await sleep(100);
+      console.log(`[COMBAT] Pillared up with ${blockItem.name} (y=${bot?.entity?.position?.y?.toFixed(1)}).`);
+      return true;
+    }
+
+    combatPillarFailCount += 1;
+    if (combatPillarFailCount >= 3) {
+      combatPillarBackoffUntil = Date.now() + 2600;
+      combatPillarFailCount = 0;
+    }
+    return false;
+  } catch (err) {
+    combatPillarFailCount += 1;
+    if (combatPillarFailCount >= 3) {
+      combatPillarBackoffUntil = Date.now() + 2600;
+      combatPillarFailCount = 0;
+    }
+    console.log('[COMBAT] Pillar place failed:', err.message);
+    return false;
+  } finally {
+    if (bot) setMoveControls(false, false, false, false, false, false);
+    combatUsingUtility = false;
+    combatEquipBusy = false;
+    combatLastWeaponCheck = 0;
+  }
+}
+
+function findPillarBlockToBreak(target, botPos, eyePos) {
+  if (!bot) return null;
+  const tx = Math.floor(target.position.x);
+  const ty = Math.floor(target.position.y);
+  const tz = Math.floor(target.position.z);
+
+  // 1. Directly underneath target's feet (drops them immediately if reachable)
+  const underFeet = bot.blockAt(target.position.floored().offset(0, -1, 0));
+  if (
+    underFeet &&
+    underFeet.boundingBox === 'block' &&
+    !PROTECTED_PILLAR_BLOCKS.has(underFeet.name) &&
+    bot.canDigBlock(underFeet)
+  ) {
+    const center = underFeet.position.offset(0.5, 0.5, 0.5);
+    if (eyePos.distanceTo(center) <= 4.3 && bot.digTime(underFeet) <= 1800) {
+      return underFeet;
+    }
+  }
+
+  // 2. Gravity block lower in the pillar (sand/gravel/concrete powder actually collapses)
+  for (let y = Math.floor(botPos.y); y < ty && y <= Math.floor(botPos.y) + 3; y++) {
+    const probePos = botPos.floored();
+    const b = bot.blockAt(probePos.offset(tx - probePos.x, y - probePos.y, tz - probePos.z));
+    if (b && GRAVITY_BLOCKS.has(b.name) && bot.canDigBlock(b)) {
+      const center = b.position.offset(0.5, 0.5, 0.5);
+      if (eyePos.distanceTo(center) <= 4.3) return b;
+    }
+  }
+
+  return null;
+}
+
+function findObstacleAhead(botPos, targetPos) {
+  if (!bot) return null;
+  const dx = targetPos.x - botPos.x;
+  const dz = targetPos.z - botPos.z;
+  const h = Math.hypot(dx, dz);
+  if (h < 0.8) return null;
+  const ux = dx / h;
+  const uz = dz / h;
+
+  for (const step of [0.85, 1.35]) {
+    const base = botPos.offset(ux * step, 0, uz * step).floored();
+    const foot = bot.blockAt(base);
+    const chest = bot.blockAt(base.offset(0, 1, 0));
+    const headUp = bot.blockAt(botPos.floored().offset(0, 2, 0));
+
+    if (isClearableObstacle(chest)) return { type: 'clearable', block: chest };
+    if (isClearableObstacle(foot)) return { type: 'clearable', block: foot };
+    if (isClearableObstacle(headUp) && bot.entity.isCollidedHorizontally) {
+      return { type: 'clearable', block: headUp };
+    }
+
+    if (isSolidObstacle(chest)) {
+      // Blocked at chest level (tree trunk, wall, low canopy) — cannot jump straight over
+      return { type: 'solid', block: chest };
+    }
+    if (isSolidObstacle(foot) && isSolidObstacle(headUp)) {
+      return { type: 'solid', block: foot };
+    }
+  }
+  return null;
+}
+
+function chooseClearDetourSide(botPos, targetPos) {
+  if (!bot) return combatStrafeDir;
+  const dx = targetPos.x - botPos.x;
+  const dz = targetPos.z - botPos.z;
+  const h = Math.hypot(dx, dz) || 1;
+  const ux = dx / h;
+  const uz = dz / h;
+  // Perpendicular left/right vectors
+  const lx = uz;
+  const lz = -ux;
+  const rx = -uz;
+  const rz = ux;
+
+  let leftScore = 0;
+  let rightScore = 0;
+  for (const dist of [1.2, 2.2]) {
+    const lFoot = bot.blockAt(botPos.offset(lx * dist, 0, lz * dist).floored());
+    const lChest = bot.blockAt(botPos.offset(lx * dist, 1, lz * dist).floored());
+    const rFoot = bot.blockAt(botPos.offset(rx * dist, 0, rz * dist).floored());
+    const rChest = bot.blockAt(botPos.offset(rx * dist, 1, rz * dist).floored());
+    if (!isSolidObstacle(lChest)) leftScore += 2;
+    if (!isSolidObstacle(lFoot)) leftScore += 1;
+    if (!isSolidObstacle(rChest)) rightScore += 2;
+    if (!isSolidObstacle(rFoot)) rightScore += 1;
+    if (hasFloorBelow(botPos.offset(lx * dist, 0, lz * dist))) leftScore += 1;
+    if (hasFloorBelow(botPos.offset(rx * dist, 0, rz * dist))) rightScore += 1;
+  }
+
+  if (leftScore === rightScore) return Math.random() < 0.5 ? 'left' : 'right';
+  return leftScore > rightScore ? 'left' : 'right';
+}
+
+function startLivePathFollow(target, onSkyBase) {
+  if (!bot || !currentMovements) return;
+  configureMovementsForCombat(currentMovements, onSkyBase);
+  bot.pathfinder.setMovements(currentMovements);
+  combatPathActive = true;
+  combatPathStartedAt = Date.now();
+  combatProgressPos = bot.entity.position.clone();
+  combatProgressCheckAt = Date.now();
+  try {
+    bot.pathfinder.setGoal(new goals.GoalFollow(target, 2), true);
+  } catch {
+    combatPathActive = false;
+  }
+}
+
+function stopLivePathFollow() {
+  if (!combatPathActive) return;
+  combatPathActive = false;
+  if (bot) {
+    try { bot.pathfinder.setGoal(null); } catch {}
+    bot.clearControlStates();
+    resetMoveCache();
+  }
+}
+
 // ---------------- Pro Combat Engine ----------------
-const SWORD_TIERS = [
-  'netherite_sword',
-  'diamond_sword',
-  'iron_sword',
-  'stone_sword',
-  'golden_sword',
-  'wooden_sword',
-];
-const AXE_TIERS = [
-  'netherite_axe',
-  'diamond_axe',
-  'iron_axe',
-  'stone_axe',
-  'golden_axe',
-  'wooden_axe',
-];
+const SWORD_TIERS = {
+  netherite_sword: 800,
+  diamond_sword: 700,
+  iron_sword: 600,
+  stone_sword: 500,
+  golden_sword: 400,
+  wooden_sword: 300,
+};
+const AXE_TIERS = {
+  netherite_axe: 800,
+  diamond_axe: 700,
+  iron_axe: 600,
+  stone_axe: 500,
+  golden_axe: 400,
+  wooden_axe: 300,
+};
 const HAZARD_BLOCKS = new Set([
   'lava',
   'flowing_lava',
@@ -763,31 +1517,135 @@ const HAZARD_BLOCKS = new Set([
   'wither_rose',
 ]);
 
-function getWeaponCooldownMs(item) {
-  const name = item?.name || '';
-  if (name.endsWith('_sword')) return 625; // 1.6 attack speed
-  if (name === 'wooden_axe' || name === 'stone_axe' || name === 'copper_axe') return 1250; // 0.8
-  if (name === 'iron_axe') return 1111; // 0.9
-  if (name === 'golden_axe' || name === 'diamond_axe' || name === 'netherite_axe') return 1000; // 1.0
-  if (name === 'trident') return 909; // 1.1
-  if (name === 'mace') return 1667; // 0.6
-  if (name.endsWith('_shovel') || name.endsWith('_pickaxe')) return 1000;
-  return 260; // bare hand
+// Calibrated human-like turn caps, legit reach (< 3.0), natural jitter, and realistic totem delays
+function getPvpProfile() {
+  if (pvpMode === 'technoblade') {
+    return {
+      maxTurnDeg: 13.5, // fast human flick (~270 deg/s max), not robotic 440 deg/s snap
+      turnGain: 0.42,
+      maxReach: 2.9, // strictly under vanilla 3.00 reach
+      angleGateDeg: 22,
+      maxChaseDist: 60,
+      offhandCheckMs: Math.floor(rand(190, 290)),
+      totemReactMinMs: 140,
+      totemReactMaxMs: 250,
+      weaponCheckMs: 120,
+      strafeMinMs: 800,
+      strafeMaxMs: 1800,
+      aimDriftX: 0.055,
+      aimDriftY: 0.065,
+      aimDriftMsMin: 340,
+      aimDriftMsMax: 680,
+      losPathDelayMs: 900,
+      sTapDist: 1.75,
+      sprintResetMinMs: 45,
+      sprintResetMaxMs: 72,
+      shieldChance: 0.58,
+      shieldMinCdMs: 260,
+      shieldDropCdMs: 125,
+      leadTicks: 1.5,
+    };
+  }
+  if (pvpMode === 'aggressive') {
+    return {
+      maxTurnDeg: 11,
+      turnGain: 0.34,
+      maxReach: 2.87,
+      angleGateDeg: 20,
+      maxChaseDist: 35,
+      offhandCheckMs: 600,
+      totemReactMinMs: 220,
+      totemReactMaxMs: 360,
+      weaponCheckMs: 200,
+      strafeMinMs: 1400,
+      strafeMaxMs: 2800,
+      aimDriftX: 0.08,
+      aimDriftY: 0.1,
+      aimDriftMsMin: 500,
+      aimDriftMsMax: 950,
+      losPathDelayMs: 1400,
+      sTapDist: 1.6,
+      sprintResetMinMs: 55,
+      sprintResetMaxMs: 85,
+      shieldChance: 0.3,
+      shieldMinCdMs: 340,
+      shieldDropCdMs: 165,
+      leadTicks: 1.0,
+    };
+  }
+  return {
+    maxTurnDeg: 8,
+    turnGain: 0.26,
+    maxReach: 2.82,
+    angleGateDeg: 16,
+    maxChaseDist: 30,
+    offhandCheckMs: 900,
+    totemReactMinMs: 280,
+    totemReactMaxMs: 460,
+    weaponCheckMs: 260,
+    strafeMinMs: 1600,
+    strafeMaxMs: 3400,
+    aimDriftX: 0.1,
+    aimDriftY: 0.12,
+    aimDriftMsMin: 550,
+    aimDriftMsMax: 1100,
+    losPathDelayMs: 1800,
+    sTapDist: 1.55,
+    sprintResetMinMs: 55,
+    sprintResetMaxMs: 90,
+    shieldChance: 0.25,
+    shieldMinCdMs: 360,
+    shieldDropCdMs: 180,
+    leadTicks: 0.5,
+  };
 }
 
-function getBestItemByOrder(order) {
+function getWeaponCooldownMs(item) {
+  const name = item?.name || '';
+  let baseSpeed = 4.0;
+  if (name.endsWith('_sword')) baseSpeed = 1.6;
+  else if (name === 'wooden_axe' || name === 'stone_axe' || name === 'copper_axe') baseSpeed = 0.8;
+  else if (name === 'iron_axe') baseSpeed = 0.9;
+  else if (name === 'golden_axe' || name === 'diamond_axe' || name === 'netherite_axe') baseSpeed = 1.0;
+  else if (name === 'trident') baseSpeed = 1.1;
+  else if (name === 'mace') baseSpeed = 0.6;
+  else if (name.endsWith('_shovel') || name.endsWith('_pickaxe')) baseSpeed = 1.0;
+
+  const haste = getBotEffectLevel('haste');
+  const fatigue = getBotEffectLevel('mining_fatigue');
+  const mult = Math.max(0.4, 1.0 + 0.1 * haste - 0.1 * fatigue);
+  return Math.ceil(1000 / (baseSpeed * mult));
+}
+
+function getWeaponScore(item, tiers) {
+  if (!item || !tiers[item.name]) return 0;
+  let score = tiers[item.name];
+  const ench = parseItemEnchants(item);
+  if (ench.sharpness) score += 50 + ench.sharpness * 55;
+  if (ench.fire_aspect) score += ench.fire_aspect * 25;
+  if (ench.knockback) score += ench.knockback * 10;
+  if (ench.sweeping_edge) score += ench.sweeping_edge * 8;
+  if (ench.unbreaking) score += ench.unbreaking * 3;
+  if (ench.mending) score += 6;
+  return score;
+}
+
+function getBestWeapon(tiers) {
   if (!bot) return null;
-  const inv = bot.inventory.items();
-  for (const name of order) {
-    const found = inv.find((i) => i.name === name);
-    if (found) return found;
+  let best = null;
+  let bestScore = 0;
+  for (const item of bot.inventory.items()) {
+    const score = getWeaponScore(item, tiers);
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
   }
-  return null;
+  return best;
 }
 
 function isTargetBlockingWithShield(entity) {
   if (!entity || entity.type !== 'player') return false;
-  // Living entity metadata index 8 bit 0x01 indicates actively using an item (Java 1.21.4)
   const handFlags = entity.metadata?.[8];
   const isUsingItem = typeof handFlags === 'number' && (handFlags & 0x01) !== 0;
   if (!isUsingItem) return false;
@@ -796,9 +1654,51 @@ function isTargetBlockingWithShield(entity) {
   return mainItem === 'shield' || offItem === 'shield';
 }
 
+function isTargetHoldingAxe(entity) {
+  if (!entity || entity.type !== 'player') return false;
+  const mainItem = entity.equipment?.[0]?.name || entity.heldItem?.name || '';
+  return mainItem.endsWith('_axe');
+}
+
+function isTargetFacingAway(target) {
+  if (!bot?.entity || !target) return false;
+  const dx = bot.entity.position.x - target.position.x;
+  const dz = bot.entity.position.z - target.position.z;
+  const angleToBot = Math.atan2(-dx, -dz);
+  return Math.abs(wrapAngle(angleToBot - target.yaw)) > Math.PI * 0.58;
+}
+
+function getNearestHitboxInfo(eyePos, target, leadTicks = 0) {
+  const halfW = (target.width || 0.6) / 2;
+  const h = target.height || 1.8;
+
+  const rnx = Math.max(target.position.x - halfW, Math.min(target.position.x + halfW, eyePos.x));
+  const rny = Math.max(target.position.y, Math.min(target.position.y + h, eyePos.y));
+  const rnz = Math.max(target.position.z - halfW, Math.min(target.position.z + halfW, eyePos.z));
+  const rawDist = Math.hypot(rnx - eyePos.x, rny - eyePos.y, rnz - eyePos.z);
+
+  const vx = Math.max(-0.35, Math.min(0.35, (target.velocity?.x || 0) * leadTicks));
+  const vz = Math.max(-0.35, Math.min(0.35, (target.velocity?.z || 0) * leadTicks));
+  const cx = target.position.x + vx;
+  const cy = target.position.y;
+  const cz = target.position.z + vz;
+
+  const pnx = Math.max(cx - halfW, Math.min(cx + halfW, eyePos.x));
+  const pny = Math.max(cy, Math.min(cy + h, eyePos.y));
+  const pnz = Math.max(cz - halfW, Math.min(cz + halfW, eyePos.z));
+  const predDist = Math.hypot(pnx - eyePos.x, pny - eyePos.y, pnz - eyePos.z);
+
+  const aimPoint = target.position.offset(
+    vx + combatAimDrift.x,
+    Math.min(h - 0.15, Math.max(0.2, h * 0.72 + combatAimDrift.y)),
+    vz + combatAimDrift.z
+  );
+
+  return { rawDist, predDist, aimPoint };
+}
+
 function hasFloorBelow(pos) {
   if (!bot) return true;
-  // -0.25 catches bottom slabs directly beneath feet as well as full blocks below
   for (const dy of [-0.25, -1.25, -2.25]) {
     const b = bot.blockAt(pos.offset(0, dy, 0));
     if (!b || HAZARD_BLOCKS.has(b.name)) continue;
@@ -827,32 +1727,35 @@ function hasLineOfSight(eyePos, targetPos) {
   }
 }
 
-async function maintainCombatOffhand() {
-  if (!bot || isEating || combatEquipBusy) return;
+async function maintainCombatOffhand(profile, forceNow = false) {
+  if (!bot || isEating || combatEquipBusy || combatUsingUtility) return;
   const now = Date.now();
-  if (now - combatLastOffhandCheck < 950) return;
+  if (!forceNow && now - combatLastOffhandCheck < profile.offhandCheckMs) return;
   combatLastOffhandCheck = now;
 
+  const isTechno = pvpMode === 'technoblade';
   const offhand = bot.inventory.slots[45];
   const inv = bot.inventory.items();
-  const totem = cfg.autoTotem ? inv.find((i) => i.name === 'totem_of_undying') : null;
-  const shield = inv.find((i) => i.name === 'shield');
+  const totem = cfg.autoTotem ? inv.find((i) => i.name === 'totem_of_undying' && i.slot !== 45) : null;
+  const shield = inv.find((i) => i.name === 'shield' && i.slot !== 45);
 
   const shouldTotem =
-    Boolean(totem) &&
-    ((combatTarget && combatTarget.type === 'player') || bot.health <= 16);
+    cfg.autoTotem &&
+    Boolean(totem || offhand?.name === 'totem_of_undying') &&
+    (isTechno || (combatTarget && combatTarget.type === 'player') || bot.health <= 16);
 
   if (shouldTotem && offhand?.name === 'totem_of_undying') return;
   if (!shouldTotem && (!shield || offhand?.name === 'shield' || offhand?.name === 'totem_of_undying')) return;
 
   combatEquipBusy = true;
   try {
-    if (shouldTotem && offhand?.name !== 'totem_of_undying') {
+    if (shouldTotem && totem && offhand?.name !== 'totem_of_undying') {
       if (combatBlocking) {
         try { bot.deactivateItem(); } catch {}
         combatBlocking = false;
       }
       await bot.equip(totem, 'off-hand');
+      console.log(`[COMBAT] Equipped Totem of Undying (remaining: ${countItemInInvAndOffhand('totem_of_undying')}).`);
     } else if (!shouldTotem && shield && offhand?.name !== 'shield' && offhand?.name !== 'totem_of_undying') {
       await bot.equip(shield, 'off-hand');
     }
@@ -862,22 +1765,29 @@ async function maintainCombatOffhand() {
   }
 }
 
-async function maintainCombatWeapon(target) {
-  if (!bot || isEating || combatEquipBusy) return;
+async function maintainCombatWeapon(target, profile, wantMace = false) {
+  if (!bot || isEating || combatEquipBusy || combatUsingUtility) return;
   const now = Date.now();
-  if (now - combatLastWeaponCheck < 250) return;
+  if (!wantMace && now - combatLastWeaponCheck < profile.weaponCheckMs) return;
   combatLastWeaponCheck = now;
 
-  const bestSword = getBestItemByOrder(SWORD_TIERS);
-  const bestAxe = getBestItemByOrder(AXE_TIERS);
+  const isTechno = pvpMode === 'technoblade';
+  const bestSword = getBestWeapon(SWORD_TIERS);
+  const bestAxe = getBestWeapon(AXE_TIERS);
+  const mace = bot.inventory.items().find((i) => i.name === 'mace') || null;
   const targetBlocking = isTargetBlockingWithShield(target);
 
   if (targetBlocking && bestAxe && now > combatTargetShieldBrokenUntil) {
     combatWantAxeUntil = now + 900;
+    combatWantAxeForShield = true;
+  } else if (now >= combatWantAxeUntil) {
+    combatWantAxeForShield = false;
   }
 
   let desired = bestSword || bestAxe;
-  if (now < combatWantAxeUntil && bestAxe) {
+  if (wantMace && mace) {
+    desired = mace;
+  } else if (now < combatWantAxeUntil && bestAxe) {
     desired = bestAxe;
   }
 
@@ -885,43 +1795,21 @@ async function maintainCombatWeapon(target) {
     combatEquipBusy = true;
     try {
       await bot.equip(desired, 'hand');
-      combatNextAttackAt = Math.max(combatNextAttackAt, Date.now() + Math.floor(rand(110, 210)));
+      const swapNow = Date.now();
+      if (wantMace && desired.name === 'mace') {
+        combatNextAttackAt = swapNow + 70;
+      } else if (combatWantAxeForShield && desired.name.endsWith('_axe')) {
+        combatNextAttackAt = swapNow + Math.floor(rand(105, 175));
+      } else {
+        const baseCd = getWeaponCooldownMs(desired);
+        const pad = isTechno ? rand(10, 35) : rand(20, 75);
+        combatNextAttackAt = swapNow + Math.max(250, Math.floor(baseCd + pad));
+      }
     } catch {
     } finally {
       combatEquipBusy = false;
     }
   }
-}
-
-function smoothLookToward(targetPos, maxStepDeg) {
-  if (!bot?.entity) return 180;
-  const eye = bot.entity.position.offset(0, 1.62, 0);
-  const dx = targetPos.x - eye.x;
-  const dy = targetPos.y - eye.y;
-  const dz = targetPos.z - eye.z;
-  const horiz = Math.hypot(dx, dz);
-
-  const desiredYaw = Math.atan2(-dx, -dz);
-  const desiredPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, Math.atan2(dy, horiz)));
-
-  const dYaw = wrapAngle(desiredYaw - bot.entity.yaw);
-  const dPitch = desiredPitch - bot.entity.pitch;
-
-  // Skip tiny duplicate look packets when already aimed closely at the target
-  if (Math.abs(dYaw) < 0.015 && Math.abs(dPitch) < 0.015) {
-    return (Math.hypot(dYaw, dPitch) * 180) / Math.PI;
-  }
-
-  const maxStepRad = (maxStepDeg * Math.PI) / 180;
-  const gain = pvpMode === 'aggressive' ? 0.35 : 0.25;
-  const stepYaw = Math.max(-maxStepRad, Math.min(maxStepRad, dYaw * gain));
-  const stepPitch = Math.max(-maxStepRad * 0.75, Math.min(maxStepRad * 0.75, dPitch * gain));
-
-  const nextYaw = bot.entity.yaw + stepYaw;
-  const nextPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, bot.entity.pitch + stepPitch));
-  bot.look(nextYaw, nextPitch, true).catch(() => {});
-
-  return (Math.hypot(dYaw - stepYaw, dPitch - stepPitch) * 180) / Math.PI;
 }
 
 function resetMoveCache() {
@@ -953,53 +1841,111 @@ function setMoveControls(forward, back, left, right, jump, sprint) {
   }
 }
 
+function chooseBlindSpotStrafe(target, botPos) {
+  const dx = botPos.x - target.position.x;
+  const dz = botPos.z - target.position.z;
+  const targetFwdX = -Math.sin(target.yaw);
+  const targetFwdZ = -Math.cos(target.yaw);
+  const cross = targetFwdX * dz - targetFwdZ * dx;
+  if (Math.random() < 0.25) {
+    return combatStrafeDir === 'left' ? 'right' : 'left';
+  }
+  return cross >= 0 ? 'right' : 'left';
+}
+
 function resetCombatFlags() {
   combatPathActive = false;
-  combatClosingIn = true;
+  combatPathStartedAt = 0;
+  combatPathFailedAt = 0;
+  combatProgressPos = null;
+  combatProgressCheckAt = 0;
+  combatDetourUntil = 0;
+  combatLastObstacleDigAt = 0;
+  combatLastPillarAttemptAt = 0;
+  combatPillarFailCount = 0;
+  combatPillarBackoffUntil = 0;
   combatCritJumpActive = false;
   combatJumpStartedAt = 0;
   combatJumpHoldUntil = 0;
+  combatJumpResetHoldUntil = 0;
   combatAirborneSince = 0;
   combatSprintResetUntil = 0;
-  combatLastAttackAt = 0;
   combatNextAttackAt = 0;
   combatLastStrafeFlipAt = Date.now();
   combatLostSightAt = 0;
   combatTargetShieldBrokenUntil = 0;
   combatWantAxeUntil = 0;
+  combatWantAxeForShield = false;
   combatBlockStartedAt = 0;
   combatLastOffhandCheck = 0;
   combatLastWeaponCheck = 0;
+  combatLastArmorCheck = 0;
   combatLastDefendTrigger = 0;
   combatLastHealAttempt = 0;
+  combatHealReset = false;
+  combatHealResetStartedAt = 0;
+  combatHealWeaveAt = 0;
+  combatComboHits = 0;
+  combatTakenStreak = 0;
+  combatFallPeakY = 0;
+  combatCrossbowCharging = false;
+  combatCrossbowStartAt = 0;
+  combatBowCharging = false;
+  combatBowStartAt = 0;
+  combatNotifiedNoFood = false;
+  combatBuffedThisFight = false;
+  if (combatTotemTimer) {
+    clearTimeout(combatTotemTimer);
+    combatTotemTimer = null;
+  }
 }
 
 function startCombat(target, retreatFirst = false) {
   if (!bot?.entity || !target || !target.isValid) return false;
   if (target.id === bot.entity.id) return false;
 
+  combatSessionId += 1;
   bot.pathfinder.setGoal(null);
   try { bot.collectBlock.cancelTask(); } catch {}
+  if (bot.targetDigBlock) {
+    try { bot.stopDigging(); } catch {}
+  }
 
   bot.clearControlStates();
   resetMoveCache();
   resetCombatFlags();
 
+  const profile = getPvpProfile();
   combatTarget = target;
   combatRetreating = Boolean(retreatFirst);
+  combatTotemCount = countItemInInvAndOffhand('totem_of_undying');
+  combatFallPeakY = bot.entity.position.y;
+  combatStartY = bot.entity.position.y;
+  combatProgressPos = bot.entity.position.clone();
+  combatProgressCheckAt = Date.now();
   isFighting = true;
   busy = true;
-  combatStrafeSwitchAt = Date.now() + Math.floor(rand(1500, 3200));
-  combatNextAttackAt = Date.now() + Math.floor(rand(180, 340));
-  console.log(`[COMBAT] Engaging ${target.username || target.name} (mode=${pvpMode}, crits=${combatAllowCrits}, retreat=${combatRetreating})`);
+  combatStrafeSwitchAt = Date.now() + Math.floor(rand(profile.strafeMinMs, profile.strafeMaxMs));
+  combatNextAttackAt = Date.now() + Math.floor(rand(140, 260));
+  console.log(
+    `[COMBAT] Engaging ${target.username || target.name} (mode=${pvpMode}, crits=${combatAllowCrits}, totems=${combatTotemCount}, blocks=${countScaffoldBlocks()}, retreat=${combatRetreating})`
+  );
   return true;
 }
 
 function stopCombat(skipEquip = false) {
-  if (combatBlocking && bot) {
-    try { bot.deactivateItem(); } catch {}
+  combatSessionId += 1;
+  if (bot) {
+    if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+      try { bot.deactivateItem(); } catch {}
+    }
+    if (bot.targetDigBlock) {
+      try { bot.stopDigging(); } catch {}
+    }
   }
   combatBlocking = false;
+  combatCrossbowCharging = false;
+  combatBowCharging = false;
   resetCombatFlags();
   const wasFighting = isFighting;
   combatTarget = null;
@@ -1007,7 +1953,7 @@ function stopCombat(skipEquip = false) {
   isFighting = false;
   if (wasFighting) busy = false;
   if (bot) {
-    bot.pathfinder.setGoal(null);
+    try { bot.pathfinder.setGoal(null); } catch {}
     bot.clearControlStates();
     resetMoveCache();
     if (!skipEquip) {
@@ -1017,7 +1963,7 @@ function stopCombat(skipEquip = false) {
 }
 
 function runCombatTick() {
-  if (!bot || !bot.entity || !isFighting) return;
+  if (!bot || !bot.entity || !isFighting || combatUsingUtility) return;
   const target = combatTarget;
 
   if (!target || !target.isValid) {
@@ -1027,56 +1973,92 @@ function runCombatTick() {
   }
 
   const now = Date.now();
+  const isTechno = pvpMode === 'technoblade';
+  const profile = getPvpProfile();
   const botPos = bot.entity.position;
   const eyePos = botPos.offset(0, 1.62, 0);
-  const dist = botPos.distanceTo(target.position);
+  const centerDist = botPos.distanceTo(target.position);
+  const horizDist = Math.hypot(target.position.x - botPos.x, target.position.z - botPos.z);
+  const targetDy = target.position.y - botPos.y;
 
-  if (dist > 30) {
+  if (centerDist > profile.maxChaseDist) {
     stopCombat();
-    notify('Target ran out of range (over 30 blocks) — disengaging.');
+    notify(`Target ran out of range (over ${profile.maxChaseDist} blocks) — disengaging.`);
     return;
   }
 
-  // Track grounded vs airborne state accurately
+  // Fallback totem pop detection (respects human-like reaction delay)
+  const curTotems = countItemInInvAndOffhand('totem_of_undying');
+  if (curTotems < combatTotemCount && now - combatLastTotemPopAt > 1500) {
+    combatLastTotemPopAt = now;
+    const mySession = combatSessionId;
+    if (combatTotemTimer) clearTimeout(combatTotemTimer);
+    combatTotemTimer = setTimeout(() => {
+      combatTotemTimer = null;
+      if (bot && isFighting && mySession === combatSessionId) {
+        maintainCombatOffhand(getPvpProfile(), true).catch(() => {});
+      }
+    }, Math.floor(rand(profile.totemReactMinMs, profile.totemReactMaxMs)));
+    console.log(`[COMBAT] Totem popped! Remaining: ${curTotems}`);
+    if (isTechno) {
+      notify(`Totem popped! Remaining totems: **${curTotems}**.`);
+    }
+  }
+  combatTotemCount = curTotems;
+
+  // Track grounded vs airborne & fall peak for crits / mace smash
   if (bot.entity.onGround) {
     combatAirborneSince = 0;
+    combatFallPeakY = botPos.y;
     if (combatCritJumpActive && now - combatJumpStartedAt > 250) {
       combatCritJumpActive = false;
       combatJumpStartedAt = 0;
     }
-  } else if (!combatAirborneSince) {
-    combatAirborneSince = now;
+  } else {
+    if (!combatAirborneSince) {
+      combatAirborneSince = now;
+      combatFallPeakY = botPos.y;
+    } else if (botPos.y > combatFallPeakY) {
+      combatFallPeakY = botPos.y;
+    }
+  }
+  const fallDist = !bot.entity.onGround ? Math.max(0, combatFallPeakY - botPos.y) : 0;
+
+  const hasGapple = hasAnyGapple();
+  const hasFood = hasAnyEdibleFood();
+  const outOfFood = bot.food <= 6;
+  const onSkyBase = isNearHome(cfg.skyHome, 25);
+
+  if (outOfFood && !hasFood && !hasGapple && !combatNotifiedNoFood) {
+    combatNotifiedNoFood = true;
+    notify('Out of food during PvP — staying in the fight (not returning home).');
   }
 
-  const hasHealOrTotem = bot.inventory
-    .items()
-    .some((i) => i.name === 'golden_apple' || i.name === 'enchanted_golden_apple' || i.name === 'totem_of_undying');
-  if (pendingHome || (target.type === 'player' && bot.health <= cfg.pvpRetreatHp && !hasHealOrTotem)) {
-    combatRetreating = true;
+  maintainCombatOffhand(profile).catch(() => {});
+
+  // Replace broken armor mid-fight if spares exist (never touches helmet slot 5)
+  if (isTechno && !isEating && now - combatLastArmorCheck > 900) {
+    combatLastArmorCheck = now;
+    const missingArmor = ARMOR_SLOTS.some(({ slotIndex }) => !bot.inventory.slots[slotIndex]);
+    if (missingArmor) {
+      equipBestArmor({ allowInCombat: true, emptyOnly: true }).catch(() => {});
+    }
   }
 
-  // Fire equip helpers asynchronously so movement/look never stall waiting on server packets
-  maintainCombatOffhand().catch(() => {});
-
+  // Update subtle aim drift
   if (now >= combatAimDrift.nextAt) {
     combatAimDrift = {
-      x: rand(-0.1, 0.1),
-      y: rand(-0.1, 0.12),
-      z: rand(-0.1, 0.1),
-      nextAt: now + Math.floor(rand(550, 1100)),
+      x: rand(-profile.aimDriftX, profile.aimDriftX),
+      y: rand(-profile.aimDriftY, profile.aimDriftY),
+      z: rand(-profile.aimDriftX, profile.aimDriftX),
+      nextAt: now + Math.floor(rand(profile.aimDriftMsMin, profile.aimDriftMsMax)),
     };
   }
 
-  const maxTurnDeg = pvpMode === 'aggressive' ? 12 : 8; // smooth turn cap (~160-240 deg/s)
-
-  // ---- RETREAT MODE ----
+  // ---- MANUAL RETREAT MODE (only when user explicitly runs !retreat — still never runs /home) ----
   if (combatRetreating) {
-    if (combatPathActive) {
-      bot.pathfinder.setGoal(null);
-      combatPathActive = false;
-      bot.clearControlStates();
-      resetMoveCache();
-    }
+    combatHealReset = false;
+    stopLivePathFollow();
     if (combatBlocking && now - combatBlockStartedAt > 1200) {
       try { bot.deactivateItem(); } catch {}
       combatBlocking = false;
@@ -1088,15 +2070,15 @@ function runCombatTick() {
       awayDx = -Math.sin(bot.entity.yaw);
       awayDz = -Math.cos(bot.entity.yaw);
     }
-    smoothLookToward(botPos.offset(awayDx * 3, 1.4, awayDz * 3), maxTurnDeg + 2);
+    smoothLookToward(botPos.offset(awayDx * 3, 1.4, awayDz * 3), profile.maxTurnDeg + 2, profile.turnGain);
 
     const safeForward = hasFloorBelow(
       botPos.offset(-Math.sin(bot.entity.yaw) * 1.4, 0, -Math.cos(bot.entity.yaw) * 1.4)
     );
-    const wantJump = safeForward && bot.entity.onGround && !isNearHome(cfg.skyHome, 25) && !isEating;
-    setMoveControls(safeForward, false, false, false, wantJump, safeForward && !isEating);
+    const wantJump = safeForward && bot.entity.onGround && !onSkyBase && !isEating && !outOfFood;
+    setMoveControls(safeForward, false, false, false, wantJump, safeForward && !isEating && !outOfFood);
 
-    if (!isEating && !combatBlocking && dist < 3.6 && bot.inventory.slots[45]?.name === 'shield') {
+    if (!isEating && !combatBlocking && centerDist < 3.6 && bot.inventory.slots[45]?.name === 'shield' && !isTargetHoldingAxe(target)) {
       try {
         bot.activateItem(true);
         combatBlocking = true;
@@ -1106,45 +2088,437 @@ function runCombatTick() {
     return;
   }
 
-  // ---- ENGAGE MODE ----
-  maintainCombatWeapon(target).catch(() => {});
-
-  const aimY = (target.height || 1.8) * 0.72 + combatAimDrift.y;
-  const aimPoint = target.position.offset(combatAimDrift.x, aimY, combatAimDrift.z);
-  const angleErrDeg = smoothLookToward(aimPoint, maxTurnDeg);
-
-  // Check line of sight without letting pathfinder fight manual controls
-  const canSee = hasLineOfSight(eyePos, aimPoint);
-  if (canSee) {
-    combatLostSightAt = 0;
-    if (combatPathActive) {
-      bot.pathfinder.setGoal(null);
-      combatPathActive = false;
-      bot.clearControlStates();
-      resetMoveCache();
-    }
-  } else {
-    if (!combatLostSightAt) combatLostSightAt = now;
-    if (now - combatLostSightAt > 2500) {
-      if (!combatPathActive) {
-        combatPathActive = true;
-        bot.pathfinder.setGoal(
-          new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2),
-          true
-        );
+  // ---- INSTANT SPLASH POTIONS (smooth aim down, then splash) ----
+  if (isTechno && cfg.autoPotions && !isEating && !combatEquipBusy) {
+    if (bot.health <= 12 && now - combatLastHealPotAt > 3500) {
+      const healPot = findSplashPotion('healing');
+      if (healPot) {
+        combatLastHealPotAt = now;
+        stopLivePathFollow();
+        throwSplashPotionAtFeet(healPot, 'healing').catch(() => {});
+        return;
       }
+    }
+    if (!combatBuffedThisFight && now - combatLastBuffPotAt > 2000 && centerDist >= 3.0 && targetDy < 3.0) {
+      const buffPot =
+        (!hasBotEffect('strength') && findSplashPotion('strength')) ||
+        (!hasBotEffect('speed') && findSplashPotion('swiftness')) ||
+        (!hasBotEffect('regeneration') && findSplashPotion('regeneration')) ||
+        null;
+      if (buffPot) {
+        combatLastBuffPotAt = now;
+        stopLivePathFollow();
+        throwSplashPotionAtFeet(buffPot, getPotionKind(buffPot) || 'buff').catch(() => {});
+        return;
+      }
+      combatBuffedThisFight = true;
+    }
+  }
+
+  // ---- TECHNOBLADE TACTICAL HEAL-RESET (only when food/gapples exist; never runs /home) ----
+  if (isTechno && (hasGapple || hasFood)) {
+    const targetIsLow = typeof target.health === 'number' && target.health > 0 && target.health <= 7;
+    const healHpGate = targetIsLow ? 8.5 : 14;
+    const needUrgentHeal =
+      (bot.health <= healHpGate && hasGapple) ||
+      ((bot.health <= 10 || (outOfFood && !hasGapple)) && bot.food < 18 && hasFood);
+
+    if (!combatHealReset && needUrgentHeal && now - combatLastHealAttempt > 2600) {
+      combatHealReset = true;
+      combatHealResetStartedAt = now;
+      combatHealWeaveAt = now + 450;
+      stopLivePathFollow();
+      if (combatBlocking || combatCrossbowCharging || combatBowCharging) {
+        try { bot.deactivateItem(); } catch {}
+        combatBlocking = false;
+        combatCrossbowCharging = false;
+        combatBowCharging = false;
+      }
+    }
+
+    if (combatHealReset) {
+      const doneHealing =
+        !isEating &&
+        (bot.health >= 16 ||
+          (!hasGapple && bot.food >= 16 && bot.health > 10) ||
+          (now - combatHealResetStartedAt > 2500 && now - combatLastHealAttempt < 1800));
+
+      if (doneHealing) {
+        combatHealReset = false;
+        combatLastWeaponCheck = 0;
+      } else {
+        if (
+          cfg.autoPearls &&
+          !onSkyBase &&
+          bot.health <= 9.5 &&
+          centerDist <= 4.8 &&
+          countItemInInvAndOffhand('ender_pearl') >= 2 &&
+          now - combatLastPearlAt > 5500
+        ) {
+          let awayDx = botPos.x - target.position.x;
+          let awayDz = botPos.z - target.position.z;
+          const mag = Math.hypot(awayDx, awayDz) || 1;
+          const escapeSpot = botPos.offset((awayDx / mag) * 14, 0, (awayDz / mag) * 14);
+          if (hasLineOfSight(eyePos, escapeSpot.offset(0, 1.4, 0))) {
+            throwEnderPearlToward(escapeSpot).catch(() => {});
+            return;
+          }
+        }
+
+        let awayDx = botPos.x - target.position.x;
+        let awayDz = botPos.z - target.position.z;
+        if (Math.hypot(awayDx, awayDz) < 0.05) {
+          awayDx = -Math.sin(bot.entity.yaw);
+          awayDz = -Math.cos(bot.entity.yaw);
+        }
+        smoothLookToward(botPos.offset(awayDx * 3, 1.4, awayDz * 3), profile.maxTurnDeg + 2, profile.turnGain);
+
+        if (now >= combatHealWeaveAt) {
+          combatHealWeaveDir = combatHealWeaveDir === 'left' ? 'right' : 'left';
+          combatHealWeaveAt = now + Math.floor(rand(380, 650));
+        }
+
+        const safeForward = hasFloorBelow(
+          botPos.offset(-Math.sin(bot.entity.yaw) * 1.4, 0, -Math.cos(bot.entity.yaw) * 1.4)
+        );
+        const wantJump = safeForward && bot.entity.onGround && !onSkyBase && !isEating && !outOfFood;
+        setMoveControls(
+          safeForward,
+          false,
+          isEating && !onSkyBase && combatHealWeaveDir === 'left',
+          isEating && !onSkyBase && combatHealWeaveDir === 'right',
+          wantJump,
+          safeForward && !isEating && !outOfFood
+        );
+
+        const readyToEat =
+          !isEating &&
+          now - combatLastHealAttempt > 1100 &&
+          (centerDist >= 4.8 || targetDy >= 2.5 || bot.health <= 9 || now - combatHealResetStartedAt >= 1150);
+
+        if (readyToEat) {
+          combatLastHealAttempt = now;
+          eatBestItem(hasGapple, bot.health > 10).catch(() => {});
+        }
+        return;
+      }
+    }
+  }
+
+  // ---- ENGAGE MODE ----
+  const { rawDist, predDist, aimPoint } = getNearestHitboxInfo(eyePos, target, profile.leadTicks);
+  const canSee = hasLineOfSight(eyePos, aimPoint);
+  const isPillaredUp = targetDy >= 2.2 && horizDist <= 9.5;
+  const allowTerrainMod = !onSkyBase && !manualDigOff;
+
+  // Cancel active bow charge if enemy closed right into melee range or sight broke
+  if (combatBowCharging) {
+    const bowAim = getProjectileAimAngles(eyePos, target, 3.0, 0.05);
+    smoothLookAngles(bowAim.yaw, bowAim.pitch, profile.maxTurnDeg + 1, profile.turnGain);
+    const tooCloseForBow = centerDist < 3.4 && targetDy < 2.0;
+    if (tooCloseForBow || !canSee || isEating || now - combatBowStartAt > 1800) {
+      try { bot.deactivateItem(); } catch {}
+      combatBowCharging = false;
+      combatLastWeaponCheck = 0;
+    } else if (now - combatBowStartAt >= combatBowFullDrawMs) {
+      try { bot.deactivateItem(); } catch {}
+      combatBowCharging = false;
+      combatLastBowAt = now;
+      combatLastWeaponCheck = 0;
+      console.log(`[COMBAT] Shot bow (horiz=${bowAim.horiz.toFixed(1)}, dy=${targetDy.toFixed(1)}).`);
+      return;
+    } else {
+      // Gentle strafe while drawing bow (no sprinting)
+      const bowStrafe = !onSkyBase && !isPillaredUp;
+      setMoveControls(false, false, bowStrafe && combatStrafeDir === 'left', bowStrafe && combatStrafeDir === 'right', false, false);
       return;
     }
   }
 
-  // Switch strafe smoothly every 1.6-3.4s
+  // Cancel active crossbow charge if close melee range or sight broke
+  if (combatCrossbowCharging) {
+    const cbAim = getProjectileAimAngles(eyePos, target, 3.15, 0.05);
+    smoothLookAngles(cbAim.yaw, cbAim.pitch, profile.maxTurnDeg + 1, profile.turnGain);
+    if ((centerDist < 4.5 && targetDy < 2.0) || !canSee || now - combatCrossbowStartAt > 1800) {
+      try { bot.deactivateItem(); } catch {}
+      combatCrossbowCharging = false;
+      combatLastWeaponCheck = 0;
+    } else if (now - combatCrossbowStartAt >= 1290) {
+      try { bot.deactivateItem(); } catch {}
+      combatCrossbowCharging = false;
+      combatLastCrossbowAt = now - 2600; // fire on next tick
+      return;
+    } else {
+      setMoveControls(centerDist > 8, false, false, false, bot.entity.isCollidedHorizontally && bot.entity.onGround, false);
+      return;
+    }
+  }
+
+  // ---- ANTI-PILLAR COUNTER (target pillared >= 2.2 blocks above bot) ----
+  if (isPillaredUp && !isEating && rawDist > profile.maxReach - 0.1) {
+    // 1. Break the block directly under their feet (or sand/gravel column) to drop them
+    if (allowTerrainMod && now - combatLastObstacleDigAt > 900) {
+      const breakBlock = findPillarBlockToBreak(target, botPos, eyePos);
+      if (breakBlock) {
+        stopLivePathFollow();
+        combatLastObstacleDigAt = now;
+        digSingleBlockSmooth(breakBlock, true).catch(() => {});
+        return;
+      }
+    }
+
+    // 2. Shoot them off the pillar with a charged Crossbow or Bow (works even at close horizontal range!)
+    if (canSee && centerDist >= 3.2 && centerDist <= 26) {
+      if (cfg.autoCrossbow && now - combatLastCrossbowAt > 2400) {
+        const charged = bot.inventory.items().find((i) => isCrossbowCharged(i));
+        if (charged) {
+          stopLivePathFollow();
+          fireChargedCrossbow(target).catch(() => {});
+          return;
+        }
+      }
+      if (cfg.autoBow && hasAnyArrow() && now - combatLastBowAt > 1900 && !combatEquipBusy) {
+        const bow = bot.inventory.items().find((i) => i.name === 'bow');
+        if (bow) {
+          stopLivePathFollow();
+          combatBowCharging = true;
+          combatBowStartAt = now;
+          combatBowFullDrawMs = Math.floor(rand(960, 1140));
+          combatEquipBusy = true;
+          const mySession = combatSessionId;
+          bot
+            .equip(bow, 'hand')
+            .then(() => {
+              if (bot?.entity && combatBowCharging && mySession === combatSessionId) {
+                bot.activateItem();
+              }
+            })
+            .catch(() => {
+              combatBowCharging = false;
+            })
+            .finally(() => {
+              combatEquipBusy = false;
+            });
+          return;
+        }
+      }
+    }
+
+    // 3. Ender Pearl directly onto the top of their pillar (if safe HP)
+    if (
+      cfg.autoPearls &&
+      allowTerrainMod &&
+      canSee &&
+      targetDy >= 3.8 &&
+      centerDist >= 5.0 &&
+      centerDist <= 26 &&
+      (bot.health >= 11 || (curTotems > 0 && bot.health >= 8)) &&
+      now - combatLastPearlAt > 5000 &&
+      countItemInInvAndOffhand('ender_pearl') >= 1
+    ) {
+      stopLivePathFollow();
+      throwEnderPearlToward(target.position.offset(0, 0.5, 0)).catch(() => {});
+      return;
+    }
+
+    // 4. Direct smart pillar-up alongside the player (never climbs > 18 blocks above fight start without reset)
+    if (
+      cfg.autoPillar &&
+      allowTerrainMod &&
+      countScaffoldBlocks() >= 2 &&
+      botPos.y - combatStartY < 18 &&
+      now >= combatPillarBackoffUntil &&
+      now - combatLastPillarAttemptAt > 480
+    ) {
+      if (horizDist >= 1.15 && horizDist <= 3.6 && bot.entity.onGround) {
+        stopLivePathFollow();
+        pillarUpOneBlock().catch(() => {});
+        return;
+      }
+      // Step slightly out from directly underneath their pillar OR move closer to it
+      stopLivePathFollow();
+      smoothLookToward(target.position.offset(0, 0.5, 0), profile.maxTurnDeg, profile.turnGain);
+      const stepBack = horizDist < 1.15;
+      const stepFwd = horizDist > 3.6;
+      setMoveControls(stepFwd, stepBack, false, false, stepFwd && bot.entity.isCollidedHorizontally && bot.entity.onGround, false);
+      return;
+    }
+
+    // 5. Fallback: use dynamic pathfinder (with allow1by1towers + scaffoldingBlocks) to climb around trees/cliffs
+    if (!combatPathActive && allowTerrainMod && now - combatPathFailedAt > 1800) {
+      startLivePathFollow(target, onSkyBase);
+      return;
+    }
+  }
+
+  // ---- MID-RANGE CATCH-UP (horizontal runner) ----
+  if (
+    isTechno &&
+    cfg.autoPearls &&
+    allowTerrainMod &&
+    !isEating &&
+    canSee &&
+    centerDist >= 10 &&
+    centerDist <= 26 &&
+    (bot.health >= 11 || (curTotems > 0 && bot.health >= 8)) &&
+    now - combatLastPearlAt > 5000 &&
+    countItemInInvAndOffhand('ender_pearl') >= 1
+  ) {
+    stopLivePathFollow();
+    throwEnderPearlToward(target.position).catch(() => {});
+    return;
+  }
+
+  if (
+    cfg.autoCrossbow &&
+    !isEating &&
+    canSee &&
+    centerDist >= 7.0 &&
+    centerDist <= 22 &&
+    now - combatLastCrossbowAt > 2500
+  ) {
+    const charged = bot.inventory.items().find((i) => isCrossbowCharged(i));
+    if (charged) {
+      stopLivePathFollow();
+      fireChargedCrossbow(target).catch(() => {});
+      return;
+    }
+  }
+
+  if (
+    isTechno &&
+    cfg.autoCrossbow &&
+    !isEating &&
+    !combatEquipBusy &&
+    canSee &&
+    centerDist >= 11.5 &&
+    centerDist <= 24 &&
+    hasAnyProjectile() &&
+    now - combatLastCrossbowAt > 5000
+  ) {
+    const cb = bot.inventory.items().find((i) => i.name === 'crossbow');
+    if (cb && !isCrossbowCharged(cb)) {
+      stopLivePathFollow();
+      combatCrossbowCharging = true;
+      combatCrossbowStartAt = now;
+      combatEquipBusy = true;
+      const mySession = combatSessionId;
+      bot
+        .equip(cb, 'hand')
+        .then(() => {
+          if (bot?.entity && combatCrossbowCharging && mySession === combatSessionId) {
+            bot.activateItem();
+          }
+        })
+        .catch(() => {
+          combatCrossbowCharging = false;
+        })
+        .finally(() => {
+          combatEquipBusy = false;
+        });
+      return;
+    }
+  }
+
+  // ---- TREE / OBSTACLE PATHING & STUCK RECOVERY ----
+  const obstacle = rawDist > 3.1 ? findObstacleAhead(botPos, target.position) : null;
+
+  // Break blocking leaf / vine / cobweb / bush straight ahead when chasing off sky base
+  if (obstacle?.type === 'clearable' && allowTerrainMod && !isEating && now - combatLastObstacleDigAt > 750) {
+    stopLivePathFollow();
+    combatLastObstacleDigAt = now;
+    digSingleBlockSmooth(obstacle.block, false).catch(() => {});
+    return;
+  }
+
+  // Track horizontal progress to catch tree/fence/corner stalls even when canSee is true
+  let isStuck = false;
+  if (rawDist > 3.1 && !isEating && !combatBlocking) {
+    if (!combatProgressPos) {
+      combatProgressPos = botPos.clone();
+      combatProgressCheckAt = now;
+    } else if (now - combatProgressCheckAt >= 650) {
+      const movedHoriz = Math.hypot(botPos.x - combatProgressPos.x, botPos.z - combatProgressPos.z);
+      if (movedHoriz < 0.4) {
+        isStuck = true;
+      }
+      combatProgressPos = botPos.clone();
+      combatProgressCheckAt = now;
+    }
+  } else {
+    combatProgressPos = botPos.clone();
+    combatProgressCheckAt = now;
+  }
+
+  // While pathfinder is running, keep checking arrival, stuckness, and noPath fallbacks
+  if (combatPathActive) {
+    if (canSee && rawDist <= 3.1 && Math.abs(targetDy) <= 2.1 && !obstacle) {
+      stopLivePathFollow();
+    } else if (now - combatPathStartedAt > 1150 && isStuck) {
+      stopLivePathFollow();
+      combatDetourDir = chooseClearDetourSide(botPos, target.position);
+      combatDetourUntil = now + Math.floor(rand(700, 1050));
+      console.log(`[COMBAT] Path stalled — lateral detour (${combatDetourDir}) around obstacle.`);
+    } else {
+      return;
+    }
+  }
+
+  // Active lateral detour around a tree trunk or corner
+  if (now < combatDetourUntil) {
+    smoothLookToward(aimPoint, profile.maxTurnDeg, profile.turnGain);
+    const hop = bot.entity.isCollidedHorizontally && bot.entity.onGround && !onSkyBase;
+    setMoveControls(true, false, combatDetourDir === 'left', combatDetourDir === 'right', hop, !outOfFood && !onSkyBase);
+    return;
+  }
+
+  // Start dynamic pathfinder when LOS is lost OR solid trunk/wall is directly ahead OR movement stalled
+  if (rawDist > 3.1 && !isEating) {
+    if (!canSee) {
+      if (!combatLostSightAt) combatLostSightAt = now;
+    } else {
+      combatLostSightAt = 0;
+    }
+
+    const lostSightTooLong = combatLostSightAt > 0 && now - combatLostSightAt > profile.losPathDelayMs;
+    const solidAhead = obstacle?.type === 'solid';
+
+    if (lostSightTooLong || solidAhead || isStuck) {
+      if (now - combatPathFailedAt > 1600) {
+        startLivePathFollow(target, onSkyBase);
+        return;
+      }
+      // Pathfinder failed recently — steer around the obstacle directly instead of freezing
+      combatDetourDir = chooseClearDetourSide(botPos, target.position);
+      combatDetourUntil = now + Math.floor(rand(650, 950));
+      return;
+    }
+  } else {
+    combatLostSightAt = 0;
+  }
+
+  // ---- MELEE COMBAT LOOP ----
+  const wantMaceSmash =
+    isTechno &&
+    !bot.entity.onGround &&
+    fallDist >= 1.8 &&
+    rawDist <= 3.5 &&
+    Boolean(bot.inventory.items().find((i) => i.name === 'mace'));
+
+  maintainCombatWeapon(target, profile, wantMaceSmash).catch(() => {});
+
+  const angleErrDeg = smoothLookToward(aimPoint, profile.maxTurnDeg, profile.turnGain);
+
   if (now >= combatStrafeSwitchAt) {
-    combatStrafeDir = combatStrafeDir === 'left' ? 'right' : 'left';
-    combatStrafeSwitchAt = now + Math.floor(rand(1600, 3400));
+    combatStrafeDir = isTechno
+      ? chooseBlindSpotStrafe(target, botPos)
+      : combatStrafeDir === 'left'
+        ? 'right'
+        : 'left';
+    combatStrafeSwitchAt = now + Math.floor(rand(profile.strafeMinMs, profile.strafeMaxMs));
     combatLastStrafeFlipAt = now;
   }
 
-  // Ledge-safe strafe check with 600ms cooldown so it does not jitter on slabs/stairs
   const rightVecX = Math.cos(bot.entity.yaw);
   const rightVecZ = -Math.sin(bot.entity.yaw);
   const strafeSign = combatStrafeDir === 'left' ? -1 : 1;
@@ -1155,20 +2529,42 @@ function runCombatTick() {
   }
 
   const fwdDest = botPos.offset(-Math.sin(bot.entity.yaw) * 1.3, 0, -Math.cos(bot.entity.yaw) * 1.3);
-  const safeFwd = !isNearHome(cfg.skyHome, 25) || hasFloorBelow(fwdDest);
+  const safeFwd = !onSkyBase || hasFloorBelow(fwdDest);
 
-  // Hysteresis band prevents stop-start stuttering around a single distance threshold
-  if (dist > 2.85) combatClosingIn = true;
-  else if (dist < 2.1) combatClosingIn = false;
+  const takenCombo = isTechno && combatTakenStreak >= 2 && rawDist < 2.25;
+  const shouldSTap = !onSkyBase && (rawDist < profile.sTapDist || takenCombo);
+  const shouldMoveForward = safeFwd && !shouldSTap && rawDist > (combatCritJumpActive ? 1.95 : 1.75);
+  const shouldStrafe = centerDist < 6.0 && !isEating;
 
-  const shouldMoveForward = safeFwd && combatClosingIn;
-  const shouldSTap = dist < 1.55 && !isNearHome(cfg.skyHome, 25);
-  const shouldStrafe = dist < 5.5 && !isEating;
+  // Knockback jump-reset when hit on ground
+  if (
+    isTechno &&
+    !isEating &&
+    !combatBlocking &&
+    !bot.entity.isInWater &&
+    !bot.entity.isInLava &&
+    bot.entity.onGround &&
+    !onSkyBase &&
+    now - combatLastHurtAt < 110 &&
+    now > combatJumpResetHoldUntil
+  ) {
+    combatJumpResetHoldUntil = now + 155;
+  }
 
-  // Deliberate full jump arc for crits (only if PVP_CRITS is enabled)
+  // Deliberate visible jump arcs for crits (boosted automatically when out of food)
   const msUntilSwing = combatNextAttackAt - now;
   const targetBlocking = isTargetBlockingWithShield(target);
-  const critChance = pvpMode === 'aggressive' ? 0.65 : 0.45;
+  const shieldBrokenWindow = now < combatTargetShieldBrokenUntil;
+  const critChance = isTechno
+    ? outOfFood || shieldBrokenWindow || (typeof target.health === 'number' && target.health <= 10) || isTargetFacingAway(target)
+      ? 0.85
+      : combatComboHits >= 2
+        ? 0.35
+        : 0.55
+    : pvpMode === 'aggressive'
+      ? 0.62
+      : 0.42;
+
   if (
     combatAllowCrits &&
     !combatCritJumpActive &&
@@ -1178,32 +2574,32 @@ function runCombatTick() {
     !bot.entity.isInWater &&
     !bot.entity.isInLava &&
     bot.entity.onGround &&
-    dist >= 2.1 &&
-    dist <= 3.15 &&
-    msUntilSwing > 150 &&
+    rawDist >= 1.8 &&
+    rawDist <= 3.1 &&
+    msUntilSwing > 140 &&
     msUntilSwing < 400 &&
     Math.random() < critChance
   ) {
     combatCritJumpActive = true;
     combatJumpStartedAt = now;
-    combatJumpHoldUntil = now + 180; // hold jump ~180ms so the jump arc is clearly visible
+    combatJumpHoldUntil = now + 180;
   }
 
   const wantJump =
     now < combatJumpHoldUntil ||
+    now < combatJumpResetHoldUntil ||
     (shouldMoveForward && bot.entity.isCollidedHorizontally && bot.entity.onGround);
 
-  // Drop sprint briefly (55-90ms) after hitting or during crit fall without cutting forward
   const inSprintReset = now < combatSprintResetUntil;
   const fallingInCritJump =
     combatCritJumpActive && !bot.entity.onGround && bot.entity.velocity.y < 0;
   const shouldSprint =
     shouldMoveForward &&
+    !outOfFood &&
     !inSprintReset &&
     !fallingInCritJump &&
     !isEating &&
-    !combatBlocking &&
-    bot.food > 6;
+    !combatBlocking;
 
   setMoveControls(
     shouldMoveForward,
@@ -1214,23 +2610,33 @@ function runCombatTick() {
     shouldSprint
   );
 
-  // Brief shield raise while waiting on long cooldown
+  // Smart shield-flick (avoids raising shield into an enemy holding an axe)
   const hasShield = bot.inventory.slots[45]?.name === 'shield';
-  if (!isEating && hasShield && !combatBlocking && dist < 3.8 && msUntilSwing > 360 && Math.random() < 0.25) {
+  const enemyHasAxe = isTargetHoldingAxe(target);
+  if (
+    !isEating &&
+    hasShield &&
+    !enemyHasAxe &&
+    !combatBlocking &&
+    rawDist < 4.2 &&
+    msUntilSwing > profile.shieldMinCdMs &&
+    Math.random() < profile.shieldChance
+  ) {
     try {
       bot.activateItem(true);
       combatBlocking = true;
       combatBlockStartedAt = now;
     } catch {}
-  } else if (combatBlocking && (msUntilSwing <= 180 || dist > 4.6 || now - combatBlockStartedAt > 700)) {
+  } else if (
+    combatBlocking &&
+    (enemyHasAxe || msUntilSwing <= profile.shieldDropCdMs || rawDist > 4.6 || now - combatBlockStartedAt > 700)
+  ) {
     try { bot.deactivateItem(); } catch {}
     combatBlocking = false;
   }
 
-  // Never swing through walls
   if (!canSee) return;
 
-  // Crit gate: only swing airborne if WE initiated a visible jump at least 240ms ago and are falling
   const validAirCrit =
     combatAllowCrits &&
     combatCritJumpActive &&
@@ -1239,44 +2645,54 @@ function runCombatTick() {
     !bot.getControlState('sprint') &&
     now - combatJumpStartedAt >= 240 &&
     bot.entity.velocity.y < -0.08;
+  const validMaceHit =
+    wantMaceSmash &&
+    bot.heldItem?.name === 'mace' &&
+    bot.entity.velocity.y < -0.12 &&
+    rawDist <= 2.95;
   const stuckAirFallback = combatAirborneSince > 0 && now - combatAirborneSince > 700;
-  const allowedSwingState = bot.entity.onGround || validAirCrit || stuckAirFallback;
+  const allowedSwingState = bot.entity.onGround || validAirCrit || validMaceHit || stuckAirFallback;
 
-  const maxReach = pvpMode === 'aggressive' ? 2.95 : 2.88;
   const readyToSwing =
     !isEating &&
     !combatBlocking &&
     allowedSwingState &&
     now >= combatNextAttackAt &&
-    dist <= maxReach &&
-    angleErrDeg <= (pvpMode === 'aggressive' ? 24 : 18);
+    predDist <= profile.maxReach &&
+    rawDist <= profile.maxReach &&
+    angleErrDeg <= profile.angleGateDeg;
 
   if (readyToSwing && target.isValid) {
     const heldName = bot.heldItem?.name || '';
     const baseCd = getWeaponCooldownMs(bot.heldItem);
-    const jitter =
-      pvpMode === 'aggressive'
-        ? rand(-15, 45)
+    const jitter = isTechno
+      ? Math.random() < 0.1
+        ? rand(65, 115)
+        : rand(12, 58)
+      : pvpMode === 'aggressive'
+        ? rand(12, 65)
         : Math.random() < 0.1
-          ? rand(80, 190)
-          : rand(-10, 90);
+          ? rand(95, 190)
+          : rand(20, 95);
 
     try {
       bot.attack(target);
     } catch {
       return;
     }
-    combatLastAttackAt = now;
-    combatNextAttackAt = now + Math.max(240, Math.floor(baseCd + jitter));
-    combatSprintResetUntil = now + Math.floor(rand(55, 90));
+    combatComboHits += 1;
+    combatTakenStreak = 0;
+    combatNextAttackAt = now + Math.max(250, Math.floor(baseCd + jitter));
+    combatSprintResetUntil = now + Math.floor(rand(profile.sprintResetMinMs, profile.sprintResetMaxMs));
 
     if (target.type === 'player' || cfg.combatTagMobs) {
       tagCombat(`hit ${target.username || target.name}`, null, true);
     }
 
     if (heldName.endsWith('_axe') && targetBlocking) {
-      combatTargetShieldBrokenUntil = now + 4600;
+      combatTargetShieldBrokenUntil = now + 4700;
       combatWantAxeUntil = 0;
+      combatWantAxeForShield = false;
       combatLastWeaponCheck = 0;
     }
   }
@@ -1389,7 +2805,7 @@ async function trySleep(isAuto = false) {
   }
 }
 
-// ---------------- Home & Sky-Base Helpers ----------------
+// ---------------- Home & Sky-Base Helpers (strictly blocked during PvP/Combat) ----------------
 function sanitizeHomeName(raw) {
   const cleaned = (raw || '').trim().toLowerCase();
   return /^[a-z0-9_-]{1,24}$/.test(cleaned) ? cleaned : null;
@@ -1406,10 +2822,7 @@ function isNearHome(name, radius = 25) {
 
 function setSkyBaseSafety(enabled) {
   if (!currentMovements) return;
-  currentMovements.canDig = !enabled;
-  currentMovements.allowParkour = !enabled;
-  currentMovements.allow1by1towers = !enabled;
-  currentMovements.maxDropDown = enabled ? 2 : 4;
+  configureMovementsForCombat(currentMovements, enabled);
 }
 
 function stopMovementForTeleport() {
@@ -1441,6 +2854,9 @@ async function setHomeOnServer(rawName) {
   const name = sanitizeHomeName(rawName);
   if (!name) return 'Usage: `!sethome base` (single word, no spaces or brackets).';
   if (!bot?.entity) return 'Bot is offline.';
+  if (isFighting || isInCombat()) {
+    return 'Cannot run `/sethome` during PvP or while combat-tagged.';
+  }
 
   busy = true;
   try {
@@ -1493,16 +2909,9 @@ async function goToHome(rawName, timeoutMs = 12000) {
   if (!name) return 'Usage: `!home base` (single word, no spaces or brackets).';
   if (!bot?.entity) return 'Bot is offline.';
 
-  // Combat-tag lockout: never send /home while tagged — queue and retreat instead
-  if (isInCombat()) {
-    pendingHome = name;
-    if (isFighting) combatRetreating = true;
-    const left = getCombatRemainingSec().toFixed(1);
-    return (
-      `In combat (${left}s left) — cannot run \`/home ${name}\` right now.\n` +
-      `Queued \`/home ${name}\` to run automatically once the combat tag clears` +
-      `${isFighting ? ' (switching to retreat mode to stay alive)' : ''}. Send \`!cancelhome\` to abort.`
-    );
+  if (isFighting || isInCombat()) {
+    const reason = isInCombat() ? `combat-tagged (${getCombatRemainingSec().toFixed(1)}s left)` : 'actively fighting';
+    return `Refused \`/home ${name}\` — bot is ${reason} and will not return home during PvP (even if out of food or low HP).`;
   }
 
   busy = true;
@@ -1539,13 +2948,11 @@ async function goToHome(rawName, timeoutMs = 12000) {
     const joined = replies.join(' ').toLowerCase();
     const serverNote = replies.length ? `\nServer: \`${replies.join(' | ')}\`` : '';
 
-    // Server said we are still in combat despite local timer — extend tag and re-queue
     if (!teleported && (joined.includes('in combat') || joined.includes('combat tag'))) {
       const secMatch = joined.match(/(\d+(?:\.\d+)?)\s*(?:s|sec|second)/);
       const waitSecs = secMatch ? Math.ceil(Number(secMatch[1])) + 1 : 6;
       tagCombat('server rejected /home', waitSecs);
-      pendingHome = name;
-      return `Server blocked \`/home ${name}\` due to combat. Re-queued for ~${waitSecs}s from now.${serverNote}`;
+      return `Server blocked \`/home ${name}\` due to combat. Not queued — bot will stay out of home until you re-run it after combat.${serverNote}`;
     }
 
     if (teleported && bot?.entity) {
@@ -1588,10 +2995,10 @@ function startIdleBehavior() {
   }, 9000);
 }
 
-// ---------------- Combat-Tag Post-Expiry Runner ----------------
+// ---------------- Combat-Tag Post-Expiry Monitor (NO auto-home) ----------------
 function startCombatMonitor() {
   if (combatMonitorInterval) clearInterval(combatMonitorInterval);
-  combatMonitorInterval = setInterval(async () => {
+  combatMonitorInterval = setInterval(() => {
     if (!bot?.entity || !authDone) return;
     const now = Date.now();
 
@@ -1599,29 +3006,16 @@ function startCombatMonitor() {
       if (now - ts > 3000) entitySwingMap.delete(id);
     }
 
-    if (isInCombat() || now < combatSafeAfter) return;
+    if (isInCombat() || isFighting || now < combatSafeAfter) return;
 
-    // 1. Fire queued /home command automatically once tag is cleared
-    if (pendingHome) {
-      const targetHome = pendingHome;
-      pendingHome = null;
-      stopCombat();
-      notify(`Combat tag cleared — running queued \`/home ${targetHome}\`...`);
-      const res = await goToHome(targetHome);
-      notify(res);
-      return;
-    }
-
-    // 2. Run deferred manual !leave (stays offline — does NOT auto-rejoin)
-    if (pendingManualLogout && !isFighting && !busy && !manualHoldOffline) {
+    if (pendingManualLogout && !busy && !manualHoldOffline) {
       pendingManualLogout = false;
       notify('Combat tag cleared — disconnecting now (auto-rejoin paused).');
       disconnectBot(true);
       return;
     }
 
-    // 3. Run deferred scheduled logout safely once out of combat
-    if (pendingScheduledLogout && !isFighting && !busy && !forceStayOnline && !manualHoldOffline) {
+    if (pendingScheduledLogout && !busy && !forceStayOnline && !manualHoldOffline) {
       pendingScheduledLogout = false;
       notify('Combat tag cleared — taking delayed scheduled break now.');
       disconnectBot(false);
@@ -1637,7 +3031,6 @@ function startBot() {
   manualHoldOffline = false;
   pendingScheduledLogout = false;
   pendingManualLogout = false;
-  pendingHome = null;
   combatUntil = 0;
   combatSafeAfter = 0;
   entitySwingMap.clear();
@@ -1652,12 +3045,16 @@ function startBot() {
   isEating = false;
   isEquippingArmor = false;
   combatEquipBusy = false;
+  combatUsingUtility = false;
   combatBlocking = false;
   combatTarget = null;
   combatRetreating = false;
   isFighting = false;
   isTryingToSleep = false;
   lastSleepAttempt = 0;
+  combatLastHurtAt = 0;
+  combatTotemCount = 0;
+  combatLastTotemPopAt = 0;
   resetCombatFlags();
   resetMoveCache();
 
@@ -1681,27 +3078,70 @@ function startBot() {
     handleShowDialog(instance, packet);
   });
 
-  // Synchronous Pro Combat loop runs on 20 TPS physicsTick
+  // Pathfinder failure listener so tree/pillar routing falls back smoothly instead of stalling
+  instance.on('path_update', (results) => {
+    if (bot !== instance || !combatPathActive) return;
+    if (results?.status === 'noPath' || results?.status === 'timeout') {
+      combatPathFailedAt = Date.now();
+      stopLivePathFollow();
+      if (combatTarget && instance.entity) {
+        combatDetourDir = chooseClearDetourSide(instance.entity.position, combatTarget.position);
+        combatDetourUntil = Date.now() + Math.floor(rand(650, 950));
+      }
+      console.log(`[COMBAT] Pathfinder status=${results.status} — switching to detour.`);
+    }
+  });
+
+  instance.on('goal_reached', () => {
+    if (bot === instance && combatPathActive) {
+      combatPathActive = false;
+    }
+  });
+
+  // Totem-pop packet (entity status 35) with human-like reaction delay
+  instance._client.on('entity_status', (packet) => {
+    if (bot !== instance || !instance.entity) return;
+    if (packet?.entityId === instance.entity.id && packet?.entityStatus === 35) {
+      const now = Date.now();
+      const mySession = combatSessionId;
+      if (isFighting) {
+        const profile = getPvpProfile();
+        const reactMs = Math.floor(rand(profile.totemReactMinMs, profile.totemReactMaxMs));
+        if (combatTotemTimer) clearTimeout(combatTotemTimer);
+        combatTotemTimer = setTimeout(() => {
+          combatTotemTimer = null;
+          if (bot === instance && isFighting && mySession === combatSessionId) {
+            maintainCombatOffhand(getPvpProfile(), true).catch(() => {});
+          }
+        }, reactMs);
+        console.log(`[COMBAT] Totem pop packet (status 35) — re-equipping in ${reactMs}ms.`);
+        if (pvpMode === 'technoblade' && now - combatLastTotemPopAt > 1500) {
+          combatLastTotemPopAt = now;
+          const approxLeft = Math.max(0, countItemInInvAndOffhand('totem_of_undying') - 1);
+          combatTotemCount = approxLeft;
+          notify(`Totem popped! Swapping backup totem (remaining: **${approxLeft}**).`);
+        }
+      }
+    }
+  });
+
   instance.on('physicsTick', () => {
     if (bot === instance && isFighting) {
       runCombatTick();
     }
   });
 
-  // Track recent entity swings for accurate auto-defend attribution
   instance.on('entitySwingArm', (entity) => {
     if (bot === instance && entity?.id) {
       entitySwingMap.set(entity.id, Date.now());
     }
   });
 
-  // Reset combat state on death & re-equip stealth/armor on respawn
   instance.on('death', () => {
     if (bot !== instance) return;
     stopCombat(true);
     clearCombatTag('died');
-    pendingHome = null;
-    notify('Bot died — cleared combat tag and queued home.');
+    notify('Bot died in combat — cleared combat tag.');
   });
 
   instance.on('respawn', async () => {
@@ -1712,14 +3152,18 @@ function startBot() {
     await equipBestArmor();
   });
 
-  // Detect hits on bot: trigger combat tag + human-delayed auto-defend
   instance.on('entityHurt', async (entity) => {
     if (bot !== instance || !instance.entity || entity.id !== instance.entity.id) return;
     if (!authDone) return;
 
     const now = Date.now();
-    const myPos = instance.entity.position;
+    combatLastHurtAt = now;
+    if (isFighting) {
+      combatTakenStreak += 1;
+      combatComboHits = 0;
+    }
 
+    const myPos = instance.entity.position;
     const nearbyPlayer = instance.nearestEntity(
       (e) =>
         e.type === 'player' &&
@@ -1754,17 +3198,13 @@ function startBot() {
     }
 
     combatLastDefendTrigger = now;
-    await randDelay(220, 450); // Human reaction delay before fighting back
+    await randDelay(pvpMode === 'technoblade' ? 140 : 230, pvpMode === 'technoblade' ? 260 : 450);
     if (bot === instance && instance.entity && authDone && !isFighting && attacker.isValid) {
-      const retreat = Boolean(pendingHome) || (attacker.type === 'player' && instance.health <= cfg.pvpRetreatHp);
-      startCombat(attacker, retreat);
-      notify(
-        `Under attack by \`${attacker.username || attacker.name}\` — ${retreat ? 'retreating' : 'defending'} (${pvpMode} mode).`
-      );
+      startCombat(attacker, false);
+      notify(`Under attack by \`${attacker.username || attacker.name}\` — defending (${pvpMode} mode).`);
     }
   });
 
-  // CombatLogX / ActionBar / BossBar detection
   instance.on('actionBar', (jsonMsg) => {
     if (bot !== instance) return;
     inspectTextForCombatTag(extractText(jsonMsg));
@@ -1784,14 +3224,9 @@ function startBot() {
     if (bot !== instance || !instance.entity) return;
 
     const movements = new Movements(instance);
-    movements.canDig = true;
-    movements.allow1by1towers = true;
-    instance.pathfinder.setMovements(movements);
     currentMovements = movements;
-
-    if (isNearHome(cfg.skyHome, 25)) {
-      setSkyBaseSafety(true);
-    }
+    configureMovementsForCombat(movements, isNearHome(cfg.skyHome, 25));
+    instance.pathfinder.setMovements(movements);
 
     if (spawnAuthTimer) clearTimeout(spawnAuthTimer);
     spawnAuthTimer = setTimeout(() => {
@@ -1820,17 +3255,15 @@ function startBot() {
     );
   });
 
-  // Auto-equip player_head & best armor on pickup
   instance.on('playerCollect', async (collector) => {
     if (bot === instance && collector?.username === instance.username) {
       await sleep(400);
       if (bot !== instance || !instance.entity) return;
       await equipPlayerHead();
-      await equipBestArmor();
+      if (!isFighting) await equipBestArmor();
     }
   });
 
-  // Cooldown-guarded auto-sleep (skips if in combat or fighting)
   instance.on('time', () => {
     if (
       bot === instance &&
@@ -1850,7 +3283,6 @@ function startBot() {
     }
   });
 
-  // Server message logging + auth handling + combat-tag checks + whitelisted auto-/tpaccept
   instance.on('messagestr', async (msg, position) => {
     if (bot !== instance) return;
     const clean = (msg || '').trim();
@@ -1878,7 +3310,6 @@ function startBot() {
       notify(`Server: \`${clean}\``);
     }
 
-    // 1. Mark auth complete (includes AuthMe wording)
     if (
       !authDone &&
       (lower.includes('successfully registered') ||
@@ -1912,7 +3343,6 @@ function startBot() {
       return;
     }
 
-    // 2. Stop retrying on wrong password / strict rejection
     if (
       !authDone &&
       (lower.includes('wrong password') ||
@@ -1930,7 +3360,6 @@ function startBot() {
       return;
     }
 
-    // 3. Auto-switch once on explicit server response (includes "isn't registered")
     if (
       !authDone &&
       !authSwitchedMode &&
@@ -1967,7 +3396,6 @@ function startBot() {
       return;
     }
 
-    // 4. First-time chat prompt trigger
     if (!authDone && authAttemptsSent === 0 && !authFailedPause) {
       if (lower.includes('/login') || lower.includes('please login')) {
         if (spawnAuthTimer) {
@@ -1989,9 +3417,9 @@ function startBot() {
       }
     }
 
-    // 5. Whitelisted auto /tpaccept only for OWNER_MC_USERNAME (after login & not in combat)
     if (
       authDone &&
+      !isFighting &&
       !isInCombat() &&
       cfg.ownerMc &&
       lower.includes(cfg.ownerMc.toLowerCase()) &&
@@ -2000,7 +3428,7 @@ function startBot() {
         lower.includes('sent you a teleport request'))
     ) {
       await randDelay(1500, 3200);
-      if (bot === instance && !isInCombat()) {
+      if (bot === instance && !isFighting && !isInCombat()) {
         instance.chat('/tpaccept');
         notify(`Accepted TPA request from ${cfg.ownerMc}.`);
       }
@@ -2040,9 +3468,9 @@ function startBot() {
     isEating = false;
     isEquippingArmor = false;
     combatEquipBusy = false;
+    combatUsingUtility = false;
     isTryingToSleep = false;
     combatUntil = 0;
-    pendingHome = null;
     pendingScheduledLogout = false;
     pendingManualLogout = false;
     clearTimers();
@@ -2072,7 +3500,6 @@ discord.on('messageCreate', async (message) => {
   const cmd = (parts.shift() || '').toLowerCase();
   const reply = (txt) => message.reply(txt.slice(0, 1900)).catch(() => {});
 
-  // Offline-capable commands
   if (cmd === 'join') {
     if (bot) return reply('Already online.');
     startBot();
@@ -2081,12 +3508,11 @@ discord.on('messageCreate', async (message) => {
 
   if (cmd === 'leave') {
     const force = parts[0] === 'force';
-    if (!force && bot && isInCombat()) {
+    if (!force && bot && (isFighting || isInCombat())) {
       pendingManualLogout = true;
       pendingScheduledLogout = false;
       return reply(
-        `In combat (${getCombatRemainingSec().toFixed(1)}s left) — logging out now may kill the bot and drop gear! ` +
-          'Disconnect queued for once combat ends (auto-rejoin will stay paused). Send `!leave force` to disconnect immediately.'
+        `In combat (${getCombatRemainingSec().toFixed(1)}s left) — disconnect delayed until fight & tag clear. Send \`!leave force\` to disconnect immediately.`
       );
     }
     disconnectBot(true);
@@ -2115,12 +3541,21 @@ discord.on('messageCreate', async (message) => {
     const p = bot.entity.position.floored();
     const head = bot.inventory.slots[5]?.name || 'none';
     const off = bot.inventory.slots[45]?.name || 'none';
-    const combatStr = isInCombat() ? `TAGGED (${getCombatRemainingSec().toFixed(1)}s)` : 'clear';
-    const qStr = pendingHome ? ` | Queued home: \`${pendingHome}\`` : '';
+    const totems = countItemInInvAndOffhand('totem_of_undying');
+    const gapples =
+      countItemInInvAndOffhand('golden_apple') + countItemInInvAndOffhand('enchanted_golden_apple');
+    const pearls = countItemInInvAndOffhand('ender_pearl');
+    const healPots = countSplashPotions('healing');
+    const blocks = countScaffoldBlocks();
+    const combatStr = isFighting
+      ? `FIGHTING${isInCombat() ? ` (${getCombatRemainingSec().toFixed(1)}s tag)` : ''}`
+      : isInCombat()
+        ? `TAGGED (${getCombatRemainingSec().toFixed(1)}s)`
+        : 'clear';
     return reply(
       `Pos: (${p.x}, ${p.y}, ${p.z}) | HP: ${bot.health} | Food: ${bot.food} | Helmet: \`${head}\` | Offhand: \`${off}\` | ` +
-        `Auth: ${authDone ? 'done' : 'pending'} | Reg: ${isUserRegistered() ? 'yes' : 'no'} | ` +
-        `Combat: ${combatStr} | PvP: ${pvpMode} | Crits: ${combatAllowCrits ? 'on' : 'off'}${qStr}`
+        `Totems: ${totems} | Gapples: ${gapples} | Pearls: ${pearls} | HealPots: ${healPots} | Blocks: ${blocks} | ` +
+        `Auth: ${authDone ? 'done' : 'pending'} | Combat: ${combatStr} | PvP: ${pvpMode} | Crits: ${combatAllowCrits ? 'on' : 'off'}`
     );
   }
 
@@ -2129,21 +3564,23 @@ discord.on('messageCreate', async (message) => {
     return reply(`Cleared registered status for \`${cfg.username}\`. Next join will run \`/register\` once.`);
   }
 
-  if (cmd === 'cancelhome') {
-    if (!pendingHome) return reply('No home teleport is queued.');
-    const old = pendingHome;
-    pendingHome = null;
-    combatRetreating = false;
-    return reply(`Cancelled queued \`/home ${old}\`.`);
-  }
-
   if (cmd === 'pvpmode') {
-    const next = (parts[0] || '').toLowerCase();
-    if (next !== 'legit' && next !== 'aggressive') {
-      return reply(`Current mode: **${pvpMode}**. Usage: \`!pvpmode legit\` or \`!pvpmode aggressive\`.`);
+    const raw = (parts[0] || '').toLowerCase();
+    if (!['legit', 'aggressive', 'aggro', 'technoblade', 'techno'].includes(raw)) {
+      return reply(
+        `Current mode: **${pvpMode}**. Usage: \`!pvpmode legit\`, \`!pvpmode aggressive\`, or \`!pvpmode technoblade\`.`
+      );
     }
-    pvpMode = next;
-    return reply(`PvP mode set to **${pvpMode}**.`);
+    pvpMode = normalizePvpMode(raw);
+    combatLastOffhandCheck = 0;
+    combatLastWeaponCheck = 0;
+    combatHealReset = false;
+    combatRetreating = false;
+    return reply(
+      pvpMode === 'technoblade'
+        ? 'PvP mode set to **technoblade** (smooth human-like tracking, tree/obstacle detour, anti-pillar break/bow/pearl/climb, axe shield-breaks, stays in PvP).'
+        : `PvP mode set to **${pvpMode}**.`
+    );
   }
 
   if (cmd === 'crits') {
@@ -2186,17 +3623,17 @@ discord.on('messageCreate', async (message) => {
         '`!status` • `!join` • `!leave` (or `!leave force`) • `!stay` • `!inv`',
         '`!register` • `!login` • `!resetauth`',
         '`!follow` or `!follow Steve` • `!goto 100 64 -50` • `!stop`',
-        '`!kill Steve` or `!kill zombie` • `!retreat` • `!pvpmode legit` / `!pvpmode aggressive` • `!crits on` / `!crits off` • `!autodefend on` / `!autodefend off`',
+        '`!kill Steve` or `!kill zombie` • `!retreat` • `!pvpmode legit` / `!pvpmode aggressive` / `!pvpmode technoblade` • `!crits on` / `!crits off` • `!autodefend on` / `!autodefend off`',
         '`!mine iron_ore 8` (add `--force` near sky base) • `!sleep` • `!autosleep on` / `!autosleep off` • `!sort` • `!wearhead` • `!weararmor`',
-        '`!sethome base` • `!sethome ground` • `!home base` • `!home ground` • `!base` • `!ground` • `!cancelhome` • `!homes` • `!forgethome ground` • `!dig on` / `!dig off`',
+        '`!sethome base` • `!sethome ground` • `!home base` • `!home ground` • `!base` • `!ground` • `!homes` • `!forgethome ground` • `!dig on` / `!dig off`',
         '`!tpa` or `!tpa Steve` • `!tpaccept` • `!raw /list`',
+        '*(During PvP/combat, `/home` is strictly blocked under every condition — including out of food or low HP.)*',
       ].join('\n')
     );
   }
 
   if (!bot || !bot.entity) return reply('Bot is offline. Send `!join` first.');
 
-  // Manual auth overrides
   if (cmd === 'register') {
     if (!cfg.password) return reply('Set `BOT_PASSWORD` in `.env` first.');
     authFailedPause = false;
@@ -2218,10 +3655,8 @@ discord.on('messageCreate', async (message) => {
     return reply('Sent `/login` using `BOT_PASSWORD` from `.env`.');
   }
 
-  // Action commands
   if (cmd === 'stop') {
     busy = false;
-    pendingHome = null;
     stopMovementForTeleport();
     return reply('Stopped all active tasks.');
   }
@@ -2239,7 +3674,9 @@ discord.on('messageCreate', async (message) => {
     } else {
       combatRetreating = true;
     }
-    return reply(`Switching to retreat mode (combat tag: ${isInCombat() ? getCombatRemainingSec().toFixed(1) + 's left' : 'clear'}).`);
+    return reply(
+      `Manual retreat active (will not run \`/home\`; combat tag: ${isInCombat() ? getCombatRemainingSec().toFixed(1) + 's left' : 'clear'}).`
+    );
   }
 
   if (cmd === 'follow') {
@@ -2314,13 +3751,14 @@ discord.on('messageCreate', async (message) => {
           (e.username || '').toLowerCase() === targetName)
     );
     if (!entity) return reply(`No \`${targetName}\` found nearby.`);
-    if (bot.entity.position.distanceTo(entity.position) > 30) {
-      return reply(`\`${entity.username || entity.name}\` is over 30 blocks away — move closer first.`);
+    const maxChase = getPvpProfile().maxChaseDist;
+    if (bot.entity.position.distanceTo(entity.position) > maxChase) {
+      return reply(`\`${entity.username || entity.name}\` is over ${maxChase} blocks away — move closer first.`);
     }
 
     stopMovementForTeleport();
     startCombat(entity, false);
-    return reply(`Engaging \`${entity.username || entity.name}\` in **${pvpMode}** mode (crits: **${combatAllowCrits ? 'on' : 'off'}**).`);
+    return reply(`Engaging \`${entity.username || entity.name}\` in **${pvpMode}** mode (crits: **${combatAllowCrits ? 'on' : 'off'}**). Will not return home during PvP.`);
   }
 
   if (cmd === 'sort') {
@@ -2342,7 +3780,7 @@ discord.on('messageCreate', async (message) => {
   }
 
   if (cmd === 'weararmor') {
-    if (isFighting) return reply('Cannot swap armor mid-fight — wait until combat ends or send `!stop`.');
+    if (isFighting) return reply('Cannot manually swap armor mid-fight (broken pieces auto-replace in technoblade mode).');
     if (isEating) return reply('Bot is eating — try `!weararmor` again in a moment.');
     const equipped = await equipBestArmor();
     return reply(
@@ -2367,7 +3805,6 @@ discord.on('messageCreate', async (message) => {
     return reply(items.length ? items.join(', ') : 'Inventory is empty.');
   }
 
-  // Home & sky-base commands (all respect combat-tag lockout)
   if (cmd === 'sethome') return reply(await setHomeOnServer(parts[0]));
   if (cmd === 'home') return reply(await goToHome(parts[0]));
   if (cmd === 'base') return reply(await goToHome(cfg.skyHome));
@@ -2375,25 +3812,24 @@ discord.on('messageCreate', async (message) => {
 
   if (cmd === 'dig') {
     const enable = parts[0] !== 'off';
-    setSkyBaseSafety(!enable);
+    manualDigOff = !enable;
+    setSkyBaseSafety(!enable || isNearHome(cfg.skyHome, 25));
     return reply(`Digging, parkour, and pillaring: **${enable ? 'ON' : 'OFF (sky-base safe)'}**.`);
   }
 
-  // Teleport & raw command
   if (cmd === 'tpa') {
-    if (isInCombat() && !parts.includes('--force')) {
-      return reply(`In combat (${getCombatRemainingSec().toFixed(1)}s left) — \`/tpa\` is usually blocked. Wait or add \`--force\`.`);
+    if (isFighting || isInCombat()) {
+      return reply(`Refused \`/tpa\` — bot is in PvP/combat (${getCombatRemainingSec().toFixed(1)}s left).`);
     }
-    const cleanParts = parts.filter((p) => p !== '--force');
-    const target = cleanParts[0] || cfg.ownerMc;
+    const target = parts[0] || cfg.ownerMc;
     if (!target) return reply('Usage: `!tpa Steve`');
     bot.chat(`/tpa ${target}`);
     return reply(`Sent \`/tpa ${target}\`.`);
   }
 
   if (cmd === 'tpaccept') {
-    if (isInCombat() && !parts.includes('--force')) {
-      return reply(`In combat (${getCombatRemainingSec().toFixed(1)}s left) — \`/tpaccept\` is usually blocked.`);
+    if (isFighting || isInCombat()) {
+      return reply(`Refused \`/tpaccept\` — bot is in PvP/combat (${getCombatRemainingSec().toFixed(1)}s left).`);
     }
     bot.chat('/tpaccept');
     return reply('Sent `/tpaccept`.');
@@ -2402,9 +3838,9 @@ discord.on('messageCreate', async (message) => {
   if (cmd === 'raw') {
     const rawText = message.content.trim().replace(/^!raw\s*/i, '');
     if (!rawText) return reply('Usage: `!raw /list`');
-    if (isInCombat() && /^\/?(?:[a-z0-9_]+:)?home\b/i.test(rawText)) {
+    if ((isFighting || isInCombat()) && /^\/?(?:[a-z0-9_]+:)?(?:home|spawn|warp|tpa|tpaccept|back)\b/i.test(rawText)) {
       return reply(
-        `In combat (${getCombatRemainingSec().toFixed(1)}s left) — cannot run \`${rawText}\` right now. Use \`!home base\` to queue it safely.`
+        `Refused \`${rawText}\` — teleport commands are strictly blocked during PvP/combat.`
       );
     }
     bot.chat(rawText);
